@@ -1,0 +1,120 @@
+import { hash, type Interval } from "./activity.ts";
+import { resource, url, type Config } from "./config.ts";
+
+// OTLP protobuf subset: length-delimited messages, enums, fixed64 timestamps and doubles.
+function varint(n: number) {
+  const bytes = [];
+  while (n >= 128) {
+    bytes.push((n % 128) + 128);
+    n = Math.floor(n / 128);
+  }
+  return Buffer.from([...bytes, n]);
+}
+function field(id: number, ...parts: (Buffer | string)[]) {
+  const b = Buffer.concat(
+    parts.map((p) => (typeof p === "string" ? Buffer.from(p) : p)),
+  );
+  return Buffer.concat([varint(id * 8 + 2), varint(b.length), b]);
+}
+const scalar = (id: number, n: number) =>
+  Buffer.concat([varint(id * 8), varint(n)]);
+function fixed(id: number, value: bigint | number) {
+  const b = Buffer.alloc(8);
+  if (typeof value === "bigint") b.writeBigUInt64LE(value);
+  else b.writeDoubleLE(value);
+  return Buffer.concat([varint(id * 8 + 1), b]);
+}
+function attrs(id: number, map: Record<string, string>) {
+  return Object.entries(map).map(([key, value]) =>
+    field(id, field(1, key), field(2, field(1, value))),
+  );
+}
+
+export function encode(activity: Interval, c: Config) {
+  const { pane, start, end, outcome } = activity;
+  const id = hash("orca.activity.v1", pane, start);
+  const ok = outcome === "success";
+  const final_status = ok || outcome === "failure" ? "completed" : "cancelled";
+  const span = {
+    start: BigInt(start) * 1000000n,
+    end: BigInt(end) * 1000000n,
+    fields: {
+      "gen_ai.operation.name": "invoke_agent",
+      "orca.activity.id": id,
+      "orca.scope": "pane_activity",
+      "orca.outcome": outcome,
+      status: ok ? "ok" : "error",
+      final_status,
+      ...(!ok ? { "error.type": "orca." + outcome } : {}),
+    },
+  };
+  const resourceMessage = field(1, ...attrs(1, resource(c)));
+  const scope = field(1, field(1, "orca-otel-plugin"));
+  const request = (content: Buffer) =>
+    field(1, resourceMessage, field(2, scope, field(2, content)));
+  const traces = request(
+    Buffer.concat([
+      field(1, Buffer.from(id.slice(0, 32), "hex")),
+      field(2, Buffer.from(id.slice(32, 48), "hex")),
+      field(5, "invoke_agent"),
+      scalar(6, 1),
+      fixed(7, span.start),
+      fixed(8, span.end),
+      ...attrs(9, span.fields),
+      field(15, scalar(3, ok ? 1 : 2)),
+    ]),
+  );
+  const duration = Number(span.end - span.start) / 1e9;
+  const bounds = [1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200];
+  const index = bounds.filter((b) => duration > b).length;
+  const point = field(
+    1,
+    ...attrs(9, {
+      final_status: span.fields.final_status,
+      status: span.fields.status === "ok" ? "completed" : "error",
+    }),
+    fixed(2, span.start),
+    fixed(3, span.end),
+    fixed(4, 1n),
+    fixed(5, duration),
+    ...[...bounds, Infinity].map((_, i) => fixed(6, i === index ? 1n : 0n)),
+    ...bounds.map((b) => fixed(7, b)),
+  );
+  const metrics = request(
+    Buffer.concat([
+      field(1, "gen_ai.workflow.duration"),
+      field(3, "s"),
+      field(9, point, scalar(2, 1)),
+    ]),
+  );
+  return { traces, metrics };
+}
+export type Signal = "traces" | "metrics";
+export async function send(signal: Signal, body: Buffer, c: Config) {
+  try {
+    const headers = new Headers(c.headers);
+    headers.set("content-type", "application/x-protobuf");
+    const res = await fetch(url(c, signal), {
+      method: "POST",
+      redirect: "error",
+      headers,
+      body: new Uint8Array(body),
+      signal: AbortSignal.timeout(
+        Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
+      ),
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return false;
+    }
+    // Both OTLP response types use partial_success=1, rejected_*=1.
+    if (!res.headers.get("content-type")?.includes("protobuf")) {
+      await res.body?.cancel();
+      return true;
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    return !bytes.length || (bytes[0] === 10 && bytes[1] === 0);
+  } catch {
+    return false;
+  }
+}

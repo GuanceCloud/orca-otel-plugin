@@ -1,0 +1,17 @@
+{
+  "name": "orca-otel-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bash scripts/test.sh",
+    "check": "tsc -p .",
+    "package": "bash scripts/package.sh"
+  },
+  "devDependencies": {
+    "@opentelemetry/otlp-transformer": "^0.57.2",
+    "@types/node": "^24.19.5",
+    "prettier": "^3.10.3",
+    "typescript": "^5.9.3"
+  }
+}

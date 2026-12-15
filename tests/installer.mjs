@@ -1,0 +1,135 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, basename } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createServer } from "node:http";
+import { once } from "node:events";
+const exec = promisify(execFile);
+test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "test-orca-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cli = join(home, "fake-orca");
+  const env = {
+    HOME: home,
+    PATH: process.env.PATH,
+    ORCA_CLI_COMMAND: cli,
+    XDG_CONFIG_HOME: join(home, "xdg"),
+    CODEX_HOME: join(home, "empty"),
+  };
+  writeFileSync(
+    cli,
+    `#!/usr/bin/env node
+const args=process.argv.slice(2)
+const pluginKey='local.guance-gtrace'
+if(args.includes('install')&&!args.includes('approved')){
+ console.log(JSON.stringify({ok:false,error:{code:'approval_required',message:'Review access'}}));process.exit(3)
+}
+console.log(JSON.stringify({ok:true,result:{pluginKey,contentHash:"a".repeat(64),version:"0.1.0",plugin:{status:"idle"},removed:true}}))`,
+    { mode: 0o700 },
+  );
+  await exec("bash", ["scripts/package.sh"], { env });
+  await exec("sha256sum", ["-c", "SHA256SUMS"], { cwd: "dist", env });
+  const requests = [];
+  let corrupt = true;
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    const file = basename(req.url);
+    res.end(
+      corrupt && file.endsWith(".sha256")
+        ? "wrong"
+        : readFileSync(join("dist", file)),
+    );
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = "http://127.0.0.1:" + server.address().port;
+  const file = join(home, ".config/orca-otel-plugin/gtrace.json");
+  const config = () => JSON.parse(readFileSync(file));
+  const run = (oss, ...args) =>
+    exec(
+      "bash",
+      ["dist/" + (oss ? "install.sh" : "install-release.sh"), ...args],
+      {
+        env: {
+          ...env,
+          ...(oss
+            ? { OSS_ENDPOINT: base + oss }
+            : {
+                ORCA_OTEL_GITHUB_RELEASE_BASE:
+                  base + "/releases/latest/download",
+              }),
+        },
+      },
+    );
+  const flags = [
+    "latest",
+    "--type",
+    "gtrace",
+    "--endpoint",
+    base,
+    "--x-token",
+    "synthetic",
+    "--tag",
+    "env=qa",
+    "--tag",
+    "agent_name=orca",
+  ];
+  await assert.rejects(run("/", ...flags), /Checksum/);
+  corrupt = false;
+  await assert.rejects(
+    run("/", ...flags),
+    (err) => err.code === 3 && !err.stderr.includes("synthetic"),
+  );
+  assert(!existsSync(file));
+  const approve = ["--approve", "approved"];
+  await run("/agent_plugins/", ...flags, ...approve);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(config().headers["X-Token"], "synthetic");
+  assert.equal(config().resourceAttributes.env, "qa");
+  const before = {
+    ...config(),
+    enabled: false,
+    custom: 9,
+    tracePath: "v1/traces",
+    captureContent: "none",
+  };
+  writeFileSync(file, JSON.stringify(before));
+  await run(null, "0.1.0", "--no-config", ...approve);
+  assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
+  await run(null, "latest", ...approve);
+  assert.deepEqual(config(), before);
+  await run(null, "latest", "--enable", "--tag", "env=prod", ...approve);
+  assert.deepEqual(config(), {
+    ...before,
+    enabled: true,
+    resourceAttributes: { env: "prod", agent_name: "orca" },
+  });
+  assert(
+    requests.includes(
+      "/agent_plugins/orca-otel-plugin/orca-otel-plugin.tar.gz",
+    ),
+  );
+  assert(
+    requests.includes(
+      "/releases/download/v0.1.0/orca-otel-plugin-v0.1.0.tar.gz",
+    ),
+  );
+  assert(
+    requests.includes("/releases/latest/download/orca-otel-plugin.tar.gz"),
+  );
+  await run(null, "latest", "--uninstall");
+  assert(existsSync(file));
+  await run(null, "latest", "--uninstall", "--purge");
+  assert(!existsSync(file));
+});
