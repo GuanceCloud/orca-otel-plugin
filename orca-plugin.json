@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "guance-gtrace",
-  "name": "Guance GTrace for Orca",
+  "name": "Orca Telemetry",
   "description": "Exports confirmed Orca pane activity intervals to a configured OTLP endpoint.",
   "version": "0.1.0",
   "engines": {"orca": ">=1.4.299"},

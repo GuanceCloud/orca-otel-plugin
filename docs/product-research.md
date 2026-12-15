@@ -2,7 +2,7 @@
 
 ## Scope and evidence
 
-Linux Desktop 1.4.299, 2026-12-15. Target repository GuanceCloud/orca-otel-plugin. Sources are Orca's bundled orca-plugin-authoring events, manifest, host and CLI references, generated orca/host and orca/worker declarations, an earlier sanitized structured Chat experiment and the [GTrace AI conventions](https://github.com/GuanceCloud/guance-gtrace-ai-semantic-conventions/tree/main/docs/zh) for agents, traces and metrics.
+Linux Desktop 1.4.299, 2026-12-15. See the [plugin repository](../README.md) for installation instructions. Sources are Orca's bundled orca-plugin-authoring events, manifest, host and CLI references, generated orca/host and orca/worker declarations, an earlier sanitized structured Chat experiment and the [GTrace AI conventions](https://github.com/GuanceCloud/guance-gtrace-ai-semantic-conventions/tree/main/docs/zh) for agents, traces and metrics.
 
 ## Capabilities and sources
 

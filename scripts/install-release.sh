@@ -32,7 +32,11 @@ else
   fi
   archive="$tmp/$asset"
   for suffix in '' .sha256; do
-    curl -fsSL --max-time 90 --proto '=https,http' "${base%/}/$asset$suffix" -o "$archive$suffix"
+    curl -fsSL --max-time 90 --proto '=https,http' "${base%/}/$asset$suffix" -o "$archive$suffix" 2>/dev/null || {
+      status=$?
+      echo "Failed to download $asset$suffix (curl exit $status). Check the release version and network connection." >&2
+      exit "$status"
+    }
   done
 fi
 expected=$(awk -v file="$(basename "$archive")" '$2==file || $2=="*"file {print $1;exit}' "$archive.sha256")
