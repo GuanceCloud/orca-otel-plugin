@@ -4,7 +4,7 @@ A native TypeScript trusted worker for Orca Desktop 1.4.299 or newer. It observe
 
 ## Install
 
-The Unix installers require a running local Orca desktop with plugins turned on, Node 24, Bash, curl, tar and sha256sum or shasum. Linux x64 was exercised. Windows, remote hosts and headless servers are unsupported. Set ORCA_CLI_COMMAND to the absolute Orca CLI path if needed. Use a trusted release and a trusted network. The adjacent SHA-256 file detects corruption but does not authenticate a compromised server.
+The Unix installers require a running local Orca desktop with plugins turned on, Node 24, Bash, curl, tar and sha256sum or shasum. Linux x64 was exercised. Windows, remote hosts and headless servers are unsupported. The installer and Connector resolve ORCA_CLI_COMMAND as one executable path or command name. An invalid override is an error. Without it Linux looks up only `orca-ide` and macOS looks up `orca`. Linux rejects the system screen reader at /usr/bin/orca and links to it. An explicit IDE shim named orca is supported. Use a trusted release and a trusted network. The adjacent SHA-256 file detects corruption but does not authenticate a compromised server.
 
 From a release asset directory, use the archive and its matching .sha256 file.
 
@@ -14,15 +14,33 @@ bash install-release.sh ./orca-otel-plugin.tar.gz --type gtrace \
   --tag env=prod --tag agent_id=example --tag agent_name=orca
 ```
 
-Orca must approve **local.guance-gtrace**. Review the source, the trusted worker's local user privileges and the agent:read grant for agent.status.changed. Exit 3 means review is required. After review, repeat the same command with `--approve <fingerprint>` from Orca. Never reuse approval for different files. An unattended connector cannot grant this approval. Complete the approved install locally before repeating the connector command. No telemetry configuration is written on refusal. The host copies files from a stable content-addressed source directory. Code changes may need new consent. The installer never turns on the plugin system.
+Orca must approve **local.guance-gtrace**. Review the source, the trusted worker's local user privileges and the agent:read grant for agent.status.changed. Installer exit 3 means review is required. The Connector may wrap this as exit 1 with the child exit status and consent prompt. After review, repeat the same command with `--approve <fingerprint>` from Orca. Never reuse approval for different files. An unattended connector cannot grant this approval. Complete the approved install locally before repeating the connector command. No telemetry configuration is written on refusal. The host copies files from a stable content-addressed source directory. Code changes may need new consent. The installer never turns on the plugin system.
 
 For releases, the Connector agent is `orca` and the repository is `GuanceCloud/orca-otel-plugin`. The shell entry points in scripts/ are shipped at the asset root.
 
 - GitHub uses install-release.sh with latest or a positional version such as v0.1.0. ORCA_OTEL_GITHUB_RELEASE_BASE selects a release asset directory, including a pinned releases/download/tag URL.
-- OSS uses install.sh and OSS_ENDPOINT pointing at the static root or its agent_plugins directory. The resolved directory is `<static-base>/agent_plugins/orca-otel-plugin/`. OSS_ENDPOINT also selects OSS for install-release.sh.
+- OSS uses install.sh and OSS_ENDPOINT pointing at the static root or its agent_plugins directory. The resolved directory is `<static-base>/agent_plugins/orca-otel-plugin/`. With install-release.sh an explicit ORCA_OTEL_GITHUB_RELEASE_BASE wins over OSS_ENDPOINT, including when the first argument is latest.
 - Both take `latest --type gtrace --endpoint URL --x-token TOKEN --tag KEY=VALUE` with repeatable tags. There is no profile or variant. Avoid recording arguments in shell history or logs. The token can be visible to local process inspectors.
-- Update with `latest --no-config` to leave the file untouched. To merge settings, omit --no-config and pass only the overrides. Choose --disable or --enable for the telemetry switch. Inspect with `orca plugin list --json`. The installer restarts only this worker after writing settings.
-- Use the same installer with the archive or version followed by --uninstall. It retains configuration and pending data. Add --purge to remove those files too. Manual host removal is also possible with `orca plugin uninstall local.guance-gtrace --json`.
+- Update with `latest --no-config` to leave the file untouched. To merge settings, omit --no-config and pass only the overrides. Choose --disable or --enable for the telemetry switch. Inspect with `obs-agent-connector status orca`. Host status disabled may require fresh approval to enable even when needsReconsent is false. The Connector reports the host state separately from the telemetry switch. The installer restarts only this worker after writing settings.
+
+## Removal and retained data
+
+These commands remove the installed local.guance-gtrace plugin. The table describes the remaining files under ~/.config/orca-otel-plugin on the host with Connector edfef8e. The host owns its registry and installed files.
+
+| Command | gtrace.json | activity.sqlite and sidecars | `source-<hash>` folders |
+| --- | --- | --- | --- |
+| obs-agent-connector remove orca | kept | kept | kept |
+| obs-agent-connector remove orca --purge-config | removed | kept | kept |
+| Installer --uninstall | kept | kept | removed |
+| Installer --uninstall --purge | removed | removed | removed |
+
+For full cleanup, keep Orca Desktop running. Use the following command even after Connector removal or a declined first install. The script checks the host list, refuses ambiguous or development entries and verifies any uninstall. It removes the SQLite database, -wal, -shm and -journal files, configuration, and content-addressed source directories. Other files remain.
+
+```bash
+bash install-release.sh ./orca-otel-plugin.tar.gz --uninstall --purge
+```
+
+Ordinary removal can resume retained uploads on reinstall. A new installer-created configuration gets a fresh local queueId. Changing the endpoint or X-Token through the installer also rotates this ID. Pending jobs and open windows are scoped by a local SHA-256 digest of queueId, the two destination URLs and sorted configured headers. Changing only X-Token in the file also isolates pending data. Restart this worker after manual changes. Old unscoped jobs cannot be retried by this version. Restoring an old configuration can re-enable its queue before expiry. Manual configurations without queueId share a scope for identical URLs and headers. Changing only resource tags does not isolate data. **Purge before switching tenants**, particularly before editing headers manually. No queue identifier is exported. In-flight requests may complete against the original endpoint. Old queue entries expire during normal pruning after seven days.
 
 ## Configuration and privacy
 
@@ -41,7 +59,7 @@ The only runtime configuration is `~/.config/orca-otel-plugin/gtrace.json` on th
 }
 ```
 
-GTrace defaults to v1/write/otel-llm and v1/write/otel-metrics, X-Token from --x-token and To-Headless set to true. Path overrides are relative to the configured endpoint. Restart this plugin after manual edits. Configuration is private to the OS account and shared across Orca profiles in that HOME. Pending data uses current endpoint and headers on retry. Purge before switching tenants.
+GTrace defaults to v1/write/otel-llm and v1/write/otel-metrics, X-Token from --x-token and To-Headless set to true. Path overrides are relative to the configured endpoint. Restart this plugin after manual edits. Configuration is private to the OS account and shared across Orca profiles in that HOME. Retry uses the current headers and resource labels within a queue.
 
 Content capture is always off. Unknown config keys survive upgrades. Only env, agent_id, agent_name, region, team, project, service.namespace and deployment.environment.name may pass from configured tags to resources. Use stable, non-sensitive labels up to 96 letters, digits, periods, underscores, spaces or hyphens. Other tags are retained locally. No dynamic identifiers appear in metrics.
 
@@ -63,18 +81,19 @@ Failures and cancellations carry bounded error.type values. Waiting and blocked 
 Use a disposable HOME with separate XDG directories and no inherited credentials. Node 24 runs TypeScript tests directly. The only npm dependencies are development dependencies. Obtain Orca types from the target host.
 
 ```bash
-orca plugin types . --json
+cli="${ORCA_CLI_COMMAND:-orca-ide}" # Linux. Use orca on macOS.
+"$cli" plugin types . --json
 npm ci
 npm run check
 npm test
-orca plugin test . --json
-orca plugin check . --json
+"$cli" plugin test . --json
+"$cli" plugin check . --json
 npm run package -- v0.1.0
 (cd dist && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 tar -xzf dist/orca-otel-plugin.tar.gz -C "$tmp"
-orca plugin validate "$tmp/orca-otel-plugin/plugin" --json
-orca plugin inspect "$tmp/orca-otel-plugin/plugin" --json
+"$cli" plugin validate "$tmp/orca-otel-plugin/plugin" --json
+"$cli" plugin inspect "$tmp/orca-otel-plugin/plugin" --json
 ```
 
 Inspect and load the packaged plugin directory. A checkout with node_modules contains symlinks that Orca rejects. For host smoke testing, use an isolated desktop, a loopback receiver and the packaged folder with plugin dev load, manual approval, plugin dev emit and plugin dev unload. Do not run synthetic events against a personal profile. Packaging creates versioned and generic archives, SHA-256 files, both shell installers and SHA256SUMS in dist/. No publication is performed.

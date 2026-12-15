@@ -42,7 +42,7 @@ function fixture(t) {
   return join(dir, "test.sqlite");
 }
 test("no identity, unconfirmed result, stale events, waiting, consecutive activity", (t) => {
-  const db = new Store(fixture(t));
+  const db = new Store(fixture(t), "fixture");
   const record = (...args) => db.record(sanitize(event("pane", ...args)));
   assert.equal(sanitize(event("", "working", 1)), undefined);
   assert.equal(
@@ -75,8 +75,8 @@ test("no identity, unconfirmed result, stale events, waiting, consecutive activi
 });
 test("two writers, restart, expired lease and independent signal completion", (t) => {
   const file = fixture(t);
-  const a = new Store(file),
-    b = new Store(file);
+  const a = new Store(file, "fixture"),
+    b = new Store(file, "fixture");
   for (const s of [a, b]) s.record(sanitize(event("p", "working", 10)));
   for (const s of [b, a]) s.record(sanitize(event("p", "done", 20, "success")));
   const tr = a.claim(),
@@ -87,7 +87,7 @@ test("two writers, restart, expired lease and independent signal completion", (t
   a.finish(tr, true);
   a.db.close();
   b.db.close();
-  const next = new Store(file);
+  const next = new Store(file, "fixture");
   assert(!next.claim());
   const retry = next.claim(Date.now() + 31000);
   assert.equal(retry.signal, "metrics");
@@ -146,7 +146,7 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
     endpoint + "/v1/metrics",
   );
   const file = fixture(t);
-  const store = new Store(file);
+  const store = new Store(file, "fixture");
   const outcomes = ["success", "failure", "cancellation"];
   for (const pane of ["chat", "bot", "worker"])
     store.record(sanitize(event(pane, "working", 10)));
@@ -265,4 +265,20 @@ test("worker restart after HTTP 503 replays only metrics", async (t) => {
     await new Promise((r) => setTimeout(r, 50));
   await deactivate();
   assert.deepEqual(requests, ["/v1/traces", "/v1/metrics", "/v1/metrics"]);
+});
+test("retained jobs and open windows belong only to their original configuration", (t) => {
+  const file = fixture(t);
+  const a = new Store(file, "old");
+  a.record(sanitize(event("active", "working", 1)));
+  a.record(sanitize(event("done", "working", 1)));
+  a.record(sanitize(event("done", "done", 2, "success")));
+  a.db.close();
+  const b = new Store(file, "new");
+  b.record(sanitize(event("active", "done", 2, "success")));
+  assert(!b.claim());
+  b.db.close();
+  const restored = new Store(file, "old");
+  assert.equal(restored.claim().signal, "traces");
+  assert.equal(restored.claim().signal, "metrics");
+  restored.db.close();
 });

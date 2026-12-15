@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 export const root = () => join(homedir(), ".config", "orca-otel-plugin");
 export type Config = {
   enabled: boolean;
+  queueId?: string;
   endpoint: string;
   tracePath?: string;
   metricsPath?: string;

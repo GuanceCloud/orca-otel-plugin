@@ -34,7 +34,7 @@ const pluginKey='local.guance-gtrace'
 if(args.includes('install')&&!args.includes('approved')){
  console.log(JSON.stringify({ok:false,error:{code:'approval_required',message:'Review access'}}));process.exit(3)
 }
-console.log(JSON.stringify({ok:true,result:{pluginKey,contentHash:"a".repeat(64),version:"0.1.0",plugin:{status:"idle"},removed:true}}))`,
+console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,contentHash:"a".repeat(64),version:"0.1.0",plugin:{status:"idle"},removed:true}}))`,
     { mode: 0o700 },
   );
   await exec("bash", ["scripts/package.sh"], { env });
@@ -128,8 +128,26 @@ console.log(JSON.stringify({ok:true,result:{pluginKey,contentHash:"a".repeat(64)
   assert(
     requests.includes("/releases/latest/download/orca-otel-plugin.tar.gz"),
   );
+  await exec(
+    "bash",
+    ["dist/install-release.sh", "latest", "--no-config", ...approve],
+    {
+      env: {
+        ...env,
+        ORCA_OTEL_GITHUB_RELEASE_BASE: base + "/releases/download/v0.1.0-rc1",
+        OSS_ENDPOINT: base + "/stale",
+      },
+    },
+  );
+  assert(
+    requests.includes("/releases/download/v0.1.0-rc1/orca-otel-plugin.tar.gz"),
+  );
+  assert(config().queueId);
   await run(null, "latest", "--uninstall");
   assert(existsSync(file));
+  rmSync(file);
+  await run(null, ...flags, ...approve);
+  assert.notEqual(config().queueId, before.queueId);
   await run(null, "latest", "--uninstall", "--purge");
   assert(!existsSync(file));
 });

@@ -7,7 +7,10 @@ const retention = 7 * 86400000;
 type Job = Interval & { signal: Signal; tries: number; owner: string };
 export class Store {
   db: DatabaseSync;
-  constructor(file: string) {
+  private prefix: string;
+  constructor(file: string, scope: string) {
+    this.prefix = scope + ":";
+
     this.db = new DatabaseSync(file);
     this.db.exec(`
   PRAGMA busy_timeout=150;
@@ -24,7 +27,8 @@ export class Store {
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
   }
-  record(e: Change) {
+  record(change: Change) {
+    const e = { ...change, pane: this.prefix + change.pane };
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -59,13 +63,16 @@ export class Store {
   }
   // A single atomic update acquires a lease. No transaction remains open during HTTP.
   claim(now = Date.now()) {
-    return this.db
+    const job = this.db
       .prepare(
         `UPDATE jobs SET owner=?,due=? WHERE rowid=(
-    SELECT rowid FROM jobs WHERE due<=? ORDER BY due,rowid LIMIT 1
+    SELECT rowid FROM jobs WHERE due<=? AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
   ) RETURNING *`,
       )
-      .get(randomUUID(), now + 30000, now) as Job | undefined;
+      .get(randomUUID(), now + 30000, now, this.prefix.length, this.prefix) as
+      Job | undefined;
+    if (job) job.pane = job.pane.slice(this.prefix.length);
+    return job;
   }
   finish(job: Job, success: boolean) {
     if (success)

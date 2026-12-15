@@ -1,3 +1,4 @@
+import { resolveCLI } from "./cli.mjs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -23,12 +24,17 @@ function fail(message) {
   console.error(message);
   process.exit(1);
 }
+let cli;
+try {
+  cli = resolveCLI();
+} catch (error) {
+  fail(error.message);
+}
 function host(...args) {
-  const run = spawnSync(
-    process.env.ORCA_CLI_COMMAND || "orca",
-    ["plugin", ...args, "--json"],
-    { encoding: "utf8" },
-  );
+  const run = spawnSync(cli, ["plugin", ...args, "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, ORCA_CLI_COMMAND: cli },
+  });
   if (run.error) fail("Orca CLI unavailable. Set ORCA_CLI_COMMAND.");
   const response = JSON.parse(run.stdout);
   if (!response.ok) {
@@ -75,10 +81,17 @@ function install() {
     (v["no-config"] && (v.enable || v.disable || v.purge))
   )
     fail("Incompatible options");
+  const { plugins } = host("list");
+  if (!Array.isArray(plugins)) fail("Invalid Orca plugin list");
+  const matches = plugins.filter((p) => p.pluginKey === key);
+  if (matches.length > 1 || matches[0]?.isDev)
+    fail("Refusing to manage a development or ambiguous plugin");
   if (v.uninstall) {
-    const result = host("uninstall", key);
-    if (result.pluginKey !== key || !result.removed)
-      fail("Uninstall was not confirmed");
+    if (matches.length) {
+      const result = host("uninstall", key);
+      if (result.pluginKey !== key || !result.removed)
+        fail("Uninstall was not confirmed");
+    }
     if (v.purge)
       for (const name of [
         "gtrace.json",
@@ -110,12 +123,17 @@ function install() {
       ? JSON.parse(readFileSync(file, "utf8"))
       : {
           enabled: true,
+          queueId: randomUUID(),
           headers: { "To-Headless": "true" },
           captureContent: "none",
         };
-    if (v.endpoint !== undefined) c.endpoint = v.endpoint;
+    if (v.endpoint !== undefined) {
+      if (c.endpoint !== v.endpoint) c.queueId = randomUUID();
+      c.endpoint = v.endpoint;
+    }
     if (v["x-token"] !== undefined) {
       c.headers ??= {};
+      if (c.headers["X-Token"] !== v["x-token"]) c.queueId = randomUUID();
       for (const k of Object.keys(c.headers))
         if (k.toLowerCase() === "x-token") delete c.headers[k];
       c.headers["X-Token"] = v["x-token"];
@@ -184,7 +202,7 @@ function install() {
       key +
       " " +
       result.version +
-      ". Verify with orca plugin list --json",
+      ". Verify with the selected Orca IDE CLI using plugin list --json",
   );
 }
 try {

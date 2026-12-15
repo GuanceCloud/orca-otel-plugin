@@ -21,7 +21,7 @@ else
     asset="$name-$version.tar.gz"
     path="releases/download/$version"
   fi
-  if [[ -n "${OSS_ENDPOINT:-}" ]]; then
+  if [[ -n "${OSS_ENDPOINT:-}" && -z "${ORCA_OTEL_GITHUB_RELEASE_BASE:-}" ]]; then
     base="${OSS_ENDPOINT%/}"
     base="${base%/$name}"
     base="${base%/agent_plugins}"
