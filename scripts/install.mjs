@@ -17,6 +17,7 @@ import {
 } from "node:fs";
 
 const key = "local.guance-gtrace";
+const displayName = "Orca Telemetry";
 const root = join(homedir(), ".config", "orca-otel-plugin");
 const file = join(root, "gtrace.json");
 const plugin = fileURLToPath(new URL("../plugin/", import.meta.url));
@@ -40,7 +41,11 @@ function host(...args) {
   if (!response.ok) {
     const { code, message } = response.error;
     if (["approval_required", "approval_stale"].includes(code)) {
-      console.error(message);
+      console.error(
+        message
+          .replaceAll(key, displayName)
+          .replaceAll(key.slice("local.".length), displayName),
+      );
       console.error(
         "Review access, then rerun the installer with --approve and the displayed fingerprint.",
       );
@@ -106,7 +111,7 @@ function install() {
         if (/^source-[a-f0-9]{64}$/.test(dir))
           rmSync(join(root, dir), { recursive: true, force: true });
       }
-    console.log("Removed " + key);
+    console.log("Removed " + displayName);
     return;
   }
   const manifest = JSON.parse(
@@ -199,7 +204,7 @@ function install() {
   }
   console.log(
     "Installed " +
-      key +
+      displayName +
       " " +
       result.version +
       ". Verify with the selected Orca IDE CLI using plugin list --json",

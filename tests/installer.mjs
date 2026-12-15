@@ -32,7 +32,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
 const args=process.argv.slice(2)
 const pluginKey='local.guance-gtrace'
 if(args.includes('install')&&!args.includes('approved')){
- console.log(JSON.stringify({ok:false,error:{code:'approval_required',message:'Review access'}}));process.exit(3)
+ console.log(JSON.stringify({ok:false,error:{code:'approval_required',message:'Review access for '+pluginKey+' (agent:read) --approve abc123'}}));process.exit(3)
 }
 console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,contentHash:"a".repeat(64),version:"0.1.0",plugin:{status:"idle"},removed:true}}))`,
     { mode: 0o700 },
@@ -89,11 +89,17 @@ console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,cont
   corrupt = false;
   await assert.rejects(
     run("/", ...flags),
-    (err) => err.code === 3 && !err.stderr.includes("synthetic"),
+    (err) =>
+      err.code === 3 &&
+      err.stderr.includes(
+        "Review access for Orca Telemetry (agent:read) --approve abc123",
+      ) &&
+      !err.stderr.includes("synthetic"),
   );
   assert(!existsSync(file));
   const approve = ["--approve", "approved"];
-  await run("/agent_plugins/", ...flags, ...approve);
+  const installed = await run("/agent_plugins/", ...flags, ...approve);
+  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.0\./);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(config().headers["X-Token"], "synthetic");
   assert.equal(config().resourceAttributes.env, "qa");
@@ -143,7 +149,8 @@ console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,cont
     requests.includes("/releases/download/v0.1.0-rc1/orca-otel-plugin.tar.gz"),
   );
   assert(config().queueId);
-  await run(null, "latest", "--uninstall");
+  const removed = await run(null, "latest", "--uninstall");
+  assert.equal(removed.stdout.trim(), "Removed Orca Telemetry");
   assert(existsSync(file));
   rmSync(file);
   await run(null, ...flags, ...approve);

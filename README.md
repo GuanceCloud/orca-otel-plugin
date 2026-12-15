@@ -1,4 +1,4 @@
-# Guance GTrace for Orca
+# Orca Telemetry
 
 A native TypeScript trusted worker for Orca Desktop 1.4.299 or newer. It observes **Orca pane activity**. A confirmed working-to-done interval produces one independent orchestration root and one duration measurement. A pane can serve Chat, Bot or Worker. The event does not identify which role it serves. This plugin cannot count user turns, infer dispatch parentage or observe provider execution.
 
@@ -6,17 +6,17 @@ A native TypeScript trusted worker for Orca Desktop 1.4.299 or newer. It observe
 
 The Unix installers require a running local Orca desktop with plugins turned on, Node 24, Bash, curl, tar and sha256sum or shasum. Linux x64 was exercised. Windows, remote hosts and headless servers are unsupported. The installer and Connector resolve ORCA_CLI_COMMAND as one executable path or command name. An invalid override is an error. Without it Linux looks up only `orca-ide` and macOS looks up `orca`. Linux rejects the system screen reader at /usr/bin/orca and links to it. An explicit IDE shim named orca is supported. Use a trusted release and a trusted network. The adjacent SHA-256 file detects corruption but does not authenticate a compromised server.
 
-From a release asset directory, use the archive and its matching .sha256 file.
+Set `GTRACE_ENDPOINT` to the base URL of your OTLP endpoint and `GTRACE_TOKEN` to your access token. Run the installer from the release directory with the archive and its matching `.sha256` file.
 
 ```bash
 bash install-release.sh ./orca-otel-plugin.tar.gz --type gtrace \
-  --endpoint https://llm-openway.guance.com --x-token "$GTRACE_TOKEN" \
+  --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN" \
   --tag env=prod --tag agent_id=example --tag agent_name=orca
 ```
 
-Orca must approve **local.guance-gtrace**. Review the source, the trusted worker's local user privileges and the agent:read grant for agent.status.changed. Installer exit 3 means review is required. The Connector may wrap this as exit 1 with the child exit status and consent prompt. After review, repeat the same command with `--approve <fingerprint>` from Orca. Never reuse approval for different files. An unattended connector cannot grant this approval. Complete the approved install locally before repeating the connector command. No telemetry configuration is written on refusal. The host copies files from a stable content-addressed source directory. Code changes may need new consent. The installer never turns on the plugin system.
+Orca requires approval for **Orca Telemetry**. Review the source, the trusted worker's local user privileges and the agent:read grant for agent.status.changed. Installer exit 3 means review is required. The Connector may wrap this as exit 1 with the child exit status and consent prompt. After review, repeat the same command with `--approve <fingerprint>` from Orca. Never reuse approval for different files. An unattended connector cannot grant this approval. Complete the approved install locally before repeating the connector command. No telemetry configuration is written on refusal. The host copies files from a stable content-addressed source directory. Code changes may need new consent. The installer never turns on the plugin system.
 
-For releases, the Connector agent is `orca` and the repository is `GuanceCloud/orca-otel-plugin`. The shell entry points in scripts/ are shipped at the asset root.
+Use the Connector agent `orca` with the [plugin repository](https://github.com/GuanceCloud/orca-otel-plugin). The shell entry points in scripts/ are shipped at the asset root.
 
 - GitHub uses install-release.sh with latest or a positional version such as v0.1.0. ORCA_OTEL_GITHUB_RELEASE_BASE selects a release asset directory, including a pinned releases/download/tag URL.
 - OSS uses install.sh and OSS_ENDPOINT pointing at the static root or its agent_plugins directory. The resolved directory is `<static-base>/agent_plugins/orca-otel-plugin/`. With install-release.sh an explicit ORCA_OTEL_GITHUB_RELEASE_BASE wins over OSS_ENDPOINT, including when the first argument is latest.
@@ -25,7 +25,7 @@ For releases, the Connector agent is `orca` and the repository is `GuanceCloud/o
 
 ## Removal and retained data
 
-These commands remove the installed local.guance-gtrace plugin. The table describes the remaining files under ~/.config/orca-otel-plugin on the host with Connector edfef8e. The host owns its registry and installed files.
+These commands remove Orca Telemetry. The table describes the remaining files under ~/.config/orca-otel-plugin on the host with Connector edfef8e. The host owns its registry and installed files.
 
 | Command | gtrace.json | activity.sqlite and sidecars | `source-<hash>` folders |
 | --- | --- | --- | --- |
