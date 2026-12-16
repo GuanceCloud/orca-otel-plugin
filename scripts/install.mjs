@@ -1,5 +1,6 @@
 import { resolveCLI } from "./cli.mjs";
 import { spawnSync } from "node:child_process";
+import { isatty } from "node:tty";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,7 @@ import {
   readdirSync,
   mkdirSync,
   readFileSync,
+  readSync,
   writeFileSync,
   renameSync,
   rmSync,
@@ -31,32 +33,93 @@ try {
 } catch (error) {
   fail(error.message);
 }
+// Only render the structured request for this package. CLI messages, commands
+// and next steps may contain arguments that must never reach the terminal.
+function review(data, { source, contentHash, version }) {
+  const grants = data?.grants;
+  const fingerprint = data?.approvalFingerprint;
+  if (
+    data?.action !== "install" ||
+    data.pluginKey !== key ||
+    data.isDev !== false ||
+    data.version !== version ||
+    data.contentIdentity !== contentHash ||
+    data.source?.kind !== "local-path" ||
+    data.source.path !== source ||
+    grants?.execution !== "trusted-worker" ||
+    !Array.isArray(grants.capabilities) ||
+    grants.capabilities.length !== 1 ||
+    grants.capabilities[0]?.kind !== "agent:read" ||
+    !Array.isArray(grants.contributions) ||
+    grants.contributions.length !== 1 ||
+    grants.contributions[0]?.kind !== "events" ||
+    grants.contributions[0].name !== "agent.status.changed" ||
+    grants.replacements != null ||
+    typeof fingerprint !== "string" ||
+    !/^ap1-[0-9a-f]{32}$/.test(fingerprint) ||
+    data.approveFlag !== "--approve " + fingerprint
+  )
+    return;
+
+  console.error(`Review access for ${displayName} ${version}`);
+  console.error("Source: " + JSON.stringify(source));
+  console.error("Access: trusted-worker runs with your OS account privileges.");
+  console.error("agent:read receives agent.status.changed events.");
+  console.error("Fingerprint: " + fingerprint);
+  return fingerprint;
+}
+
+function confirm() {
+  if (![0, 1, 2].every(isatty)) return false;
+  process.stderr.write("Trust this source and approve this access? [y/N] ");
+  // A canonical terminal returns a complete line. Reject EOF, including
+  // partial input, without opening a controlling terminal behind a pipe.
+  const line = Buffer.alloc(64);
+  const length = readSync(0, line);
+  return /^(y|yes)\r?\n$/i.test(line.toString("utf8", 0, length));
+}
+
 function host(...args) {
+  return invoke(args);
+}
+
+function invoke(args, target) {
   const run = spawnSync(cli, ["plugin", ...args, "--json"], {
     encoding: "utf8",
     env: { ...process.env, ORCA_CLI_COMMAND: cli },
   });
   if (run.error) fail("Orca CLI unavailable. Set ORCA_CLI_COMMAND.");
   const response = JSON.parse(run.stdout);
-  if (!response.ok) {
-    const { code, message } = response.error;
-    if (["approval_required", "approval_stale"].includes(code)) {
+  if (response.ok !== true) {
+    const { code, data } = response.error;
+    if (code === "approval_required" || code === "approval_stale") {
+      if (code === "approval_stale")
+        console.error(
+          "The fingerprint no longer matches. Review the current request.",
+        );
+      const fingerprint = target && review(data, target);
+      if (
+        fingerprint &&
+        code === "approval_required" &&
+        response.ok === false &&
+        run.status === 3 &&
+        !args.includes("--approve") &&
+        confirm()
+      ) {
+        return invoke([...args, "--approve", fingerprint], target);
+      }
       console.error(
-        message
-          .replaceAll(key, displayName)
-          .replaceAll(key.slice("local.".length), displayName),
-      );
-      console.error(
-        "Review access, then rerun the installer with --approve and the displayed fingerprint.",
+        fingerprint
+          ? "Access not approved. After review, use --approve with the current fingerprint."
+          : "Cannot verify this approval request. Review the plugin in Orca.",
       );
       process.exit(3);
     }
     fail(
-      "Orca plugin command failed: " +
-        code +
-        ". Check the desktop runtime and Settings > Plugins.",
+      "Orca plugin command failed. Check the desktop runtime and Settings > Plugins.",
     );
   }
+  if (run.status !== 0) fail("Orca plugin command failed.");
   return response.result;
 }
 
@@ -176,14 +239,18 @@ function install() {
     });
   if (host("inspect", source).contentHash !== contentHash)
     fail("Staged plugin changed");
-  const result = host(
-    "install",
-    source,
-    ...(v.approve ? ["--approve", v.approve] : []),
+  const result = invoke(
+    [
+      "install",
+      source,
+      ...(v.approve !== undefined ? ["--approve", v.approve] : []),
+    ],
+    { source, contentHash, version: manifest.version },
   );
   if (
     result.pluginKey !== key ||
     result.version !== manifest.version ||
+    (result.contentHash !== undefined && result.contentHash !== contentHash) ||
     result.plugin?.needsReconsent ||
     !["idle", "running", "active", "enabled"].includes(result.plugin?.status)
   )
