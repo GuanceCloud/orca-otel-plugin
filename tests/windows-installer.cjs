@@ -114,17 +114,21 @@ async function exercise(t, launcher) {
     );
   } else paths.push("/usr/bin", "/bin");
   // Resolve the selected shell before dropping PATH. No real Orca CLI on the test PATH.
-  const ps = (
+  const [version, ps] = (
     await execute(
       shell,
       [
         "-NoProfile",
         "-Command",
-        "[Diagnostics.Process]::GetCurrentProcess().MainModule.FileName",
+        "$PSVersionTable.PSVersion.ToString(); [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName",
       ],
       { env: { ...env, PATH: process.env.PATH } },
     )
-  ).stdout.trim();
+  ).stdout
+    .trim()
+    .split(/\r?\n/);
+  t.diagnostic("PowerShell " + version + " via " + launcher);
+  if (windows) assert.match(version, /pwsh/i.test(shell) ? /^7\./ : /^5\.1\./);
   env.Path = paths.join(delimiter);
   if (!windows) {
     env.PATH = env.Path;
@@ -179,14 +183,21 @@ async function exercise(t, launcher) {
       join(home, script),
       ...args,
     ];
-    const result = await execute(ps, cmd, {
+    const pending = execute(ps, cmd, {
       env,
       cwd: home,
       timeout: 20000,
-    }).catch((error) => error);
+    });
+    // Windows PowerShell can wait for EOF on a redirected input stream.
+    pending.child.stdin.end();
+    const result = await pending.catch((error) => error);
+    assert(
+      !result.killed && !result.signal,
+      script + " terminated or timed out",
+    );
     const output = result.stdout + result.stderr;
     assert.doesNotMatch(output, /synthetic|unsafe-command/);
-    assert.equal(result.code ?? 0, code, output);
+    assert.equal(result instanceof Error ? result.code : 0, code, output);
     return output;
   }
   assert.match(await run(1, github, "latest", ...flags), /Checksum/);
@@ -269,6 +280,7 @@ async function exercise(t, launcher) {
         await run(3, github, archive, "--no-config"),
         /Fingerprint: ap1-b{32}/,
       );
+      t.diagnostic("Short profile path verified");
       env.USERPROFILE = home;
     } else t.diagnostic("No alternate short profile path available");
   } else {
@@ -363,4 +375,7 @@ async function exercise(t, launcher) {
   await run(0, github, archive, "--uninstall", "--purge");
   assert(!existsSync(db) && !existsSync(config) && existsSync(other));
   assert.doesNotMatch(readFileSync(calls, "utf8"), /synthetic/);
+  t.diagnostic(
+    "GitHub and OSS verified with " + (windows ? "junction" : "symlink"),
+  );
 }
