@@ -1,3 +1,5 @@
+import { hash } from "../src/activity.ts";
+import { resolver } from "../src/source.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -125,7 +127,9 @@ for (const [name, limits, counts] of [
     assert.deepEqual(requests, counts);
     for (const [i, limit] of limits.entries()) {
       const signal = i ? "metrics" : "traces";
-      const lines = logs.filter((m) => m.startsWith(signal)).join("\n");
+      const lines = logs
+        .filter((m) => m.includes(" " + signal + " "))
+        .join("\n");
       if (limit)
         assert.match(
           lines,
@@ -213,7 +217,7 @@ test("bounded diagnostics and throwing logger", async (t) => {
       );
   assert.equal(logs.length, 2);
   log.summary(Infinity);
-  assert.equal(logs.filter((m) => m.includes("additional=99")).length, 2);
+  assert.equal(logs.filter((m) => m.includes("additional=198")).length, 1);
   const { cycle, host, requests } = await setup(t, (res) => res.end());
   host.log = () => {
     throw Error("PRIVATE");
@@ -312,4 +316,218 @@ test("live polling respects backoff and stops after the fourth failure", async (
     assert(logs.some((m) => m.includes(`retry=${i + 1}/3 delay_ms=${ms}`)));
   }
   assert(logs.some((m) => m.includes("traces dropped HTTP 503 attempts=4")));
+});
+
+const status = (terminalId, state = "done") => ({
+  workspaceId: "PRIVATE-internal",
+  workspaceListId: "PRIVATE-workspace",
+  terminalId,
+  paneKey: terminalId,
+  state,
+  receivedAt: 3,
+  mainAgent: {
+    state,
+    stateStartedAt: state === "done" ? 2 : 1,
+    outcome: "success",
+  },
+  get title() {
+    throw Error("PRIVATE");
+  },
+});
+const publicApi = (call) => ({
+  api: { major: 1, minor: 10 },
+  grantedCapabilities: ["agent:read"],
+  host: { call },
+});
+const row = {
+  terminalId: "PRIVATE-one",
+  agent: "codex",
+  state: "done",
+  stateStartedAt: 2,
+  get title() {
+    throw Error("PRIVATE");
+  },
+  get task() {
+    throw Error("PRIVATE");
+  },
+};
+
+test("concurrent identical failures retain individual sources across restart", async (t) => {
+  const { host, config, save, logs, db, emit, cycle, requests } = await setup(
+    t,
+    (res, i, n) => {
+      res.statusCode = i && n <= 2 ? 503 : 200;
+      res.end();
+    },
+  );
+  config.resourceAttributes.agent_name = "orca_lr";
+  save();
+  const calls = [];
+  Object.assign(
+    host,
+    publicApi(async (...args) => {
+      calls.push(args);
+      return {
+        agents: [
+          row,
+          {
+            terminalId: "PRIVATE-two",
+            agent: "antigravity",
+            state: "working",
+            stateStartedAt: 2,
+          },
+        ],
+      };
+    }),
+  );
+  activate(host);
+  await delay(5);
+  const terminals = ["PRIVATE-one", "PRIVATE-two"];
+  for (const state of ["working", "done", "done"])
+    for (const id of terminals) emit(status(id, state));
+  for (
+    let n = 0;
+    n < 150 && logs.filter((m) => m.includes("failed HTTP")).length < 2;
+    n++
+  )
+    await delay(10);
+  await deactivate();
+  assert.deepEqual(requests, [2, 2]);
+  db.exec("UPDATE jobs SET due=0");
+  await cycle(0);
+  assert.deepEqual(
+    calls,
+    terminals.map(() => ["agents.list", { workspaceId: "PRIVATE-workspace" }]),
+  );
+  assert.deepEqual(requests, [2, 4]);
+  assert(
+    logs.every((m) =>
+      /^\[orca-otel-plugin\] (INFO|WARN|ERROR) agent=orca_lr /.test(m),
+    ),
+  );
+  assert(
+    logs.includes(
+      "[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.0",
+    ),
+  );
+  for (const [i, id] of terminals.entries()) {
+    const prefix = hash("orca.activity.v1", hash("pane", id), 1).slice(0, 12);
+    const lines = logs.filter((m) =>
+      m.includes(
+        "activity=" + prefix + " executor=" + (i ? "unknown" : "codex"),
+      ),
+    );
+    assert.equal(lines.length, 4);
+    assert.match(lines[0], /traces accepted/);
+    assert.match(lines[1], /metrics failed HTTP 503/);
+    assert.match(lines[3], /metrics recovered/);
+  }
+});
+
+test("scoped executor requires unique current evidence and bounded RPCs", async () => {
+  const event = status(row.terminalId);
+  delete event.title;
+  const valid = {
+    terminalId: row.terminalId,
+    state: "done",
+    stateStartedAt: 2,
+    agent: "antigravity",
+  };
+  const lookup = (agents) =>
+    resolver(publicApi(async () => ({ agents })))({
+      ...event,
+      sessionId: "PRIVATE-resume",
+    })();
+  assert.equal(await lookup([valid]), "antigravity");
+  for (const agents of [
+    [],
+    [row, row],
+    [row, valid],
+    [{ ...valid, terminalId: "other" }],
+    [{ ...valid, stateStartedAt: 1 }],
+    [{ ...valid, sessionId: "other" }],
+    [{ ...valid, agent: "PRIVATE" }],
+    null,
+  ])
+    assert.equal(await lookup(agents), "unknown");
+  const api = publicApi(() => {
+    throw Error("PRIVATE");
+  });
+  assert.equal(await resolver(api)(event)(), "unknown");
+  for (const patch of [
+    { workspaceListId: null },
+    { workspaceId: null },
+    { terminalId: " " },
+    { state: "working" },
+  ])
+    assert.equal(resolver(api)({ ...event, ...patch }), undefined);
+  for (const patch of [
+    { api: { major: 1, minor: 9 } },
+    { grantedCapabilities: [] },
+    { api: undefined },
+  ])
+    assert.equal(resolver({ ...api, ...patch })(event), undefined);
+  const resolve = resolver(publicApi(() => new Promise(() => {})));
+  assert.deepEqual(
+    await Promise.all(Array.from({ length: 8 }, () => resolve(event)())),
+    Array(8).fill("unknown"),
+  );
+  assert.equal(resolve(event), undefined);
+});
+
+test("bounded summaries have no activity and unsafe labels never reach the logger", async () => {
+  const logs = [];
+  for (const agent_name of [
+    "PRIVATE\nWARN",
+    "PRIVATE\x1b",
+    "PRIVATE user",
+    "sk-PRIVATE",
+    "ghp_PRIVATE",
+    "PRIVATE",
+    "a".repeat(33),
+    {},
+    "tokenPRIVATE",
+  ]) {
+    diagnostics(
+      { log: (m) => logs.push(m) },
+      {
+        resourceAttributes: { agent_name },
+        headers: { Authorization: "Bearer PRIVATE" },
+      },
+    ).report("ready");
+    assert.equal(logs.pop(), "[orca-otel-plugin] WARN agent=unknown ready");
+  }
+  const log = diagnostics({ log: (m) => logs.push(m) });
+  for (let i = 0; i < 300; i++)
+    log.delivery(
+      {
+        pane: "PRIVATE",
+        start: i,
+        executor: "PRIVATE",
+        signal: "metrics",
+        tries: 3,
+      },
+      { kind: "http", status: 503 },
+      0,
+    );
+  assert.equal(logs.length, 256);
+  assert(
+    logs.every(
+      (m) =>
+        m.includes("ERROR agent=unknown activity=") &&
+        m.includes("executor=unknown metrics dropped") &&
+        !m.includes("PRIVATE"),
+    ),
+  );
+  log.summary(Infinity);
+  assert.equal(
+    logs.at(-1),
+    "[orca-otel-plugin] WARN agent=unknown Log limit additional=44",
+  );
+  diagnostics({
+    log: async () => {
+      throw Error("PRIVATE");
+    },
+  }).report("ready");
+  await delay(1);
 });

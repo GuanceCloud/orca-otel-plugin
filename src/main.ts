@@ -1,3 +1,4 @@
+import { resolver } from "./source.ts";
 import type { OrcaWorkerApi } from "orca/worker";
 import { join } from "node:path";
 import { hash, sanitize } from "./activity.ts";
@@ -18,8 +19,9 @@ function queueScope(c: Config) {
 }
 let stop: (() => Promise<void>) | undefined;
 export default function activate(orca: OrcaWorkerApi) {
-  const log = diagnostics(orca);
   const initial = readConfig();
+  const log = diagnostics(orca, initial);
+  const resolve = resolver(orca);
   if (!initial)
     return log.report("Startup: configuration unavailable or disabled");
   const scope = queueScope(initial);
@@ -35,7 +37,7 @@ export default function activate(orca: OrcaWorkerApi) {
       );
       return;
     }
-    if (paused) log.report("Configuration restored: resumed");
+    if (paused) log.report("Configuration restored: resumed", "INFO");
     paused = false;
     return c;
   }
@@ -43,9 +45,9 @@ export default function activate(orca: OrcaWorkerApi) {
   try {
     store = new Store(join(root(), "activity.sqlite"), scope);
   } catch {
-    return log.report("Startup: storage unavailable");
+    return log.report("Startup: storage unavailable", "ERROR");
   }
-  log.report("Startup: ready");
+  log.report("Startup: ready", "INFO");
   let closed = false;
   let pending: Promise<void> | undefined;
   let pruneAt = Date.now() + 3600000;
@@ -80,7 +82,7 @@ export default function activate(orca: OrcaWorkerApi) {
   function flush() {
     log.summary();
     pending ??= drain()
-      .catch(() => log.report("Storage or queue processing failed"))
+      .catch(() => log.report("Storage or queue processing failed", "ERROR"))
       .finally(() => {
         pending = undefined;
       });
@@ -89,10 +91,23 @@ export default function activate(orca: OrcaWorkerApi) {
     try {
       if (closed || !current()) return;
       const e = sanitize(event);
-      if (e) store.record(e);
-      if (e?.state === "done") flush();
+      if (!e) return;
+      const lookup =
+        e.state === "done" && e.outcome ? resolve(event) : undefined;
+      const start = store.record(e, !!lookup);
+      if (start && lookup) {
+        void lookup().then((type) => {
+          if (closed) return;
+          try {
+            store.identify(e.pane, start, type);
+          } catch {
+            // The jobs become eligible automatically with unknown attribution.
+          }
+          flush();
+        });
+      } else if (e.state === "done") flush();
     } catch {
-      log.report("Event processing or storage failed");
+      log.report("Event processing or storage failed", "ERROR");
     }
   });
   const timer = setInterval(flush, 2000);

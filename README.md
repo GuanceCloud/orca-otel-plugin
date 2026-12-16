@@ -224,6 +224,32 @@ or disabled, or storage cannot open, fix it and restart the worker. A change
 to the queue ID, destination or headers pauses the running worker until you
 restore the original settings or restart with the new configuration.
 
+Example worker output for two activities during a receiver outage:
+
+```text
+[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.0
+[orca-otel-plugin] WARN agent=orca_lr activity=d20195f6680f executor=codex metrics failed HTTP 503 retry=1/3 delay_ms=1000
+[orca-otel-plugin] WARN agent=orca_lr activity=45e8a78e8c61 executor=unknown metrics failed HTTP 503 retry=1/3 delay_ms=1000
+```
+
+- Set a distinct, non-secret `resourceAttributes.agent_name` for each instance
+  and restart after changing it. The log label defaults to `orca`. Use 1–32
+  ASCII characters starting with a letter, followed by letters, digits,
+  periods, underscores or hyphens. Unsafe or credential-like labels and
+  unavailable configurations produce `agent=unknown`.
+- Match `activity` against the first 12 hexadecimal characters of the span's
+  `orca.activity.id`. Both signals and their retries share this prefix.
+  No new metric dimensions are added.
+- On Host API 1.10 or later in the 1.x series, the worker can use the existing
+  `agent:read` grant for a single `agents.list` lookup at confirmed completion.
+  It passes the event's public `workspaceListId` as the workspace selector.
+  A unique terminal, matching state and identical state start are required.
+  Conflicting resume IDs disqualify a match. The worker ignores titles and
+  task contents. Only `codex` and `antigravity` are recognized. Missing or
+  ambiguous evidence, unavailable APIs, saturation (eight outstanding calls)
+  and timeouts (100 ms) yield `unknown`. The queue retains only the resulting
+  label for attribution. Retries never query a reused terminal. Legacy jobs
+  and jobs interrupted during lookup use `unknown`.
 - `traces accepted` and `metrics accepted` indicate HTTP acceptance only.
   Verify both signals in the destination to confirm ingestion. Empty 2xx
   responses and valid OTLP acknowledgements are supported. Unexpected bodies
@@ -239,8 +265,10 @@ restore the original settings or restart with the new configuration.
 - Each request contains one span or one data point. A positive OTLP
   `partial_success` rejection count drops that item immediately. A warning
   with zero rejections counts as accepted. Neither response is retried.
-- Repeated messages are summarized with `additional=` counts after a minute
-  or on shutdown. Logs omit addresses, headers, payloads and identifiers.
+- The worker logs up to 256 distinct lines per minute. Identical lines
+  and overflow contribute to one `additional=` count at rollover or shutdown.
+  This summary has no activity attribution. Logs omit addresses, headers,
+  payloads and raw event identifiers.
 
 ## Signals
 
