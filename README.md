@@ -216,6 +216,32 @@ Check `result.plugins` for the key `local.guance-gtrace`.
 
 If delivery stops, check that `enabled` is true in the private configuration.
 
+### Delivery logs
+
+Read the worker log with `orca-ide plugin logs local.guance-gtrace --json`
+(on macOS use `orca`). Look for `Startup: ready`. If configuration is unavailable
+or disabled, or storage cannot open, fix it and restart the worker. A change
+to the queue ID, destination or headers pauses the running worker until you
+restore the original settings or restart with the new configuration.
+
+- `traces accepted` and `metrics accepted` indicate HTTP acceptance only.
+  Verify both signals in the destination to confirm ingestion. Empty 2xx
+  responses and valid OTLP acknowledgements are supported. Unexpected bodies
+  such as HTML, malformed responses and bodies over 64 KiB count as failures.
+- Each activity has independent trace and metric jobs. For example,
+  `metrics failed HTTP 503 retry=1/3 delay_ms=1000` schedules the first
+  metric retry. Delays are 1, 2 and 4 seconds before eligibility. The worker
+  polls every two seconds. Failure counts survive restarts and upgrades.
+- `recovered` means a retry was accepted. The fourth failure produces
+  `dropped` and removes only that job. Older jobs already at the limit are
+  discarded without another request. A lost acknowledgement can still cause
+  duplicate delivery.
+- Each request contains one span or one data point. A positive OTLP
+  `partial_success` rejection count drops that item immediately. A warning
+  with zero rejections counts as accepted. Neither response is retried.
+- Repeated messages are summarized with `additional=` counts after a minute
+  or on shutdown. Logs omit addresses, headers, payloads and identifiers.
+
 ## Signals
 
 The worker listens only to `agent.status.changed`. Each confirmed `working` to

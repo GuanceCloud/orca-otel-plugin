@@ -17,7 +17,7 @@ test("native event schema and worker loading with configuration absent", async (
       state: "working",
       mainAgent: { state: "working", stateStartedAt: 99 },
     });
-    assert.deepEqual(worker.logs, []);
+    assert.match(worker.logs.join(" "), /configuration unavailable/);
     assert.deepEqual(worker.refusals, []);
     await worker.deactivate();
   } finally {

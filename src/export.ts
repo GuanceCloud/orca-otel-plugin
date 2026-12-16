@@ -1,3 +1,4 @@
+import { receipt } from "./response.ts";
 import { hash, type Interval } from "./activity.ts";
 import { resource, url, type Config } from "./config.ts";
 
@@ -103,18 +104,19 @@ export async function send(signal: Signal, body: Buffer, c: Config) {
         Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
       ),
     });
+    const status = res.status;
     if (!res.ok) {
-      await res.body?.cancel();
-      return false;
+      await res.body?.cancel().catch(() => {});
+      return { kind: "http", status } as const;
     }
-    // Both OTLP response types use partial_success=1, rejected_*=1.
-    if (!res.headers.get("content-type")?.includes("protobuf")) {
-      await res.body?.cancel();
-      return true;
-    }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    return !bytes.length || (bytes[0] === 10 && bytes[1] === 0);
-  } catch {
-    return false;
+    return { kind: await receipt(res, signal === "traces"), status } as const;
+  } catch (error) {
+    return {
+      kind:
+        error instanceof Error && error.name === "TimeoutError"
+          ? "timeout"
+          : "network",
+    } as const;
   }
 }
+export type Delivery = Awaited<ReturnType<typeof send>> | { kind: "encoding" };

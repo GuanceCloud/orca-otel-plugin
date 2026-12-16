@@ -4,7 +4,8 @@ import type { Change, Interval } from "./activity.ts";
 import type { Signal } from "./export.ts";
 
 const retention = 7 * 86400000;
-type Job = Interval & { signal: Signal; tries: number; owner: string };
+export const maxRetries = 3;
+export type Job = Interval & { signal: Signal; tries: number; owner: string };
 export class Store {
   db: DatabaseSync;
   private prefix: string;
@@ -66,7 +67,7 @@ export class Store {
     const job = this.db
       .prepare(
         `UPDATE jobs SET owner=?,due=? WHERE rowid=(
-    SELECT rowid FROM jobs WHERE due<=? AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
+    SELECT rowid FROM jobs WHERE (due<=? OR (tries>${maxRetries} AND owner IS NULL)) AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
   ) RETURNING *`,
       )
       .get(randomUUID(), now + 30000, now, this.prefix.length, this.prefix) as
@@ -74,12 +75,17 @@ export class Store {
     if (job) job.pane = job.pane.slice(this.prefix.length);
     return job;
   }
-  finish(job: Job, success: boolean) {
-    if (success)
-      this.db.prepare("DELETE FROM jobs WHERE owner=?").run(job.owner);
-    else
-      this.db
-        .prepare("UPDATE jobs SET owner=NULL,tries=tries+1,due=? WHERE owner=?")
-        .run(Date.now() + Math.min(300000, 1000 * 2 ** job.tries), job.owner);
+  finish(job: Job, terminal: boolean) {
+    if (terminal || job.tries >= maxRetries) {
+      const result = this.db
+        .prepare("DELETE FROM jobs WHERE owner=?")
+        .run(job.owner);
+      return result.changes ? 0 : undefined;
+    }
+    const delay = 1000 * 2 ** job.tries;
+    const result = this.db
+      .prepare("UPDATE jobs SET owner=NULL,tries=tries+1,due=? WHERE owner=?")
+      .run(Date.now() + delay, job.owner);
+    return result.changes ? delay : undefined;
   }
 }

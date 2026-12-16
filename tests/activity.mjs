@@ -156,9 +156,9 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
     const job = store.claim();
     const bodies = encode(job, config);
     assert.deepEqual(bodies, encode(job, config));
-    const ok = await send(job.signal, bodies[job.signal], config);
-    assert(ok);
-    store.finish(job, ok);
+    const { kind } = await send(job.signal, bodies[job.signal], config);
+    assert.equal(kind, "accepted");
+    store.finish(job, true);
   }
   assert(!store.claim());
   store.db.close();
