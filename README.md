@@ -28,10 +28,9 @@ Keep `install-release.sh` for upgrades and removal.
 ### Native Windows Desktop
 
 Use Windows PowerShell 5.1 or PowerShell 7, Node.js 24 and the matching
-Windows Orca IDE CLI. The Windows installers are in this checkout. The
-published v0.1.0 archive predates Windows CLI support. Until a release
-includes these scripts and the updated archive, use a local build from
-`npm run package` in Bash and copy `dist` to Windows.
+Windows Orca IDE CLI. Download `install-release.ps1`, `orca-otel-plugin.tar.gz`,
+its `.sha256` file and `SHA256SUMS` from the [v0.1.1 release](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.1).
+The v0.1.0 archive predates Windows CLI support.
 
 From that folder, verify the installer against a trusted copy of
 `SHA256SUMS` with `Get-FileHash .\install-release.ps1 -Algorithm SHA256`.
@@ -144,19 +143,19 @@ This keeps settings and queued data. To delete both, use
 ### Pin a version
 
 Replace `latest` in the installer arguments with a version. For example, to
-install v0.1.0 with existing settings, run `bash install-release.sh v0.1.0 --no-config`.
+install v0.1.1 with existing settings, run `bash install-release.sh v0.1.1 --no-config`.
 
 ### Verify a release
 
 For a manual check, download `install-release.sh`,
-`orca-otel-plugin-v0.1.0.tar.gz` and its `.sha256` file from
-[v0.1.0](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.0)
+`orca-otel-plugin-v0.1.1.tar.gz` and its `.sha256` file from
+[v0.1.1](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.1)
 into an empty directory. Before running the script, compare all three hashes
 with an independently trusted copy of `SHA256SUMS`. Checksums from the same
 server detect corruption but cannot authenticate the source.
 
 ```bash
-sha256sum install-release.sh orca-otel-plugin-v0.1.0.tar.gz{,.sha256}
+sha256sum install-release.sh orca-otel-plugin-v0.1.1.tar.gz{,.sha256}
 ```
 
 On macOS, substitute `shasum -a 256` for `sha256sum`.
@@ -167,18 +166,16 @@ Keep the matching `.sha256` beside the archive. With the GTrace variables set,
 run the following command to skip downloads. The same [approval procedure](#approve-the-worker) applies.
 
 ```bash
-bash install-release.sh ./orca-otel-plugin-v0.1.0.tar.gz --type gtrace \
+bash install-release.sh ./orca-otel-plugin-v0.1.1.tar.gz --type gtrace \
   --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN"
 ```
 
 ### Mirrors
 
-For Unix, use the released scripts. The Bash scripts in this checkout lack `--oss-endpoint` and the
-full GitHub release root handling shipped in v0.1.0. To update from a trusted
-static mirror, set `STATIC_BASE` to its root.
+To update from a trusted static mirror, set `STATIC_BASE` to its root.
 
 ```bash
-bash install-release.sh v0.1.0 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
+bash install-release.sh v0.1.1 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
 ```
 
 The released `install-release.sh` uses `ORCA_OTEL_GITHUB_RELEASE_BASE`, then
@@ -308,7 +305,7 @@ restore the original settings or restart with the new configuration.
 Example worker output for two activities during a receiver outage:
 
 ```text
-[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.0
+[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.1
 [orca-otel-plugin] WARN agent=orca_lr activity=d20195f6680f executor=codex metrics failed HTTP 503 retry=1/3 delay_ms=1000
 [orca-otel-plugin] WARN agent=orca_lr activity=45e8a78e8c61 executor=unknown metrics failed HTTP 503 retry=1/3 delay_ms=1000
 ```
@@ -386,7 +383,7 @@ npm run check
 npm test
 "$cli" plugin test . --json
 "$cli" plugin check . --json
-npm run package -- v0.1.0
+npm run package -- v0.1.1
 (cd dist && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 tar -xzf dist/orca-otel-plugin.tar.gz -C "$tmp"
