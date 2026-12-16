@@ -86,8 +86,11 @@ The trusted worker runs with your OS account's privileges. It uses
 `agent:read` to receive agent status changes. Only approve a source you trust.
 
 Enter `y` or `yes` to retry the same install once with that fingerprint.
-The installer reuses the verified files. Press Enter to decline. Declining,
-closing input or interrupting the prompt leaves your settings unchanged.
+The installer checks that the staged folder and its resolved path identify
+the same directory. A linked profile or configuration folder can cause Orca
+to report the resolved path. The installer reuses the verified files.
+Press Enter to decline. Declining, closing input or interrupting the prompt
+leaves your settings unchanged.
 If the fingerprint changes, stop and review the new request.
 
 With redirected input or output, the installer does not prompt. Exit code
@@ -261,8 +264,9 @@ for macOS. Desktop installation on macOS and ARM64 remains unverified.
 Orca has [Windows worker support](https://github.com/stablyai/orca/blob/7ed91dcfafe5287ea6f325595ee3ee5b905fdf8a/src/main/plugins/workers/parent-process/plugin-worker-env.ts),
 a [native CLI launcher](https://github.com/stablyai/orca/blob/7ed91dcfafe5287ea6f325595ee3ee5b905fdf8a/resources/win32/bin/orca.cmd)
 and a shared [worker event API](https://github.com/stablyai/orca/blob/7ed91dcfafe5287ea6f325595ee3ee5b905fdf8a/docs/reference/plugin-host-api.md#events).
-PowerShell bootstrap tests use a stub CLI on Linux. Native Windows installation,
-console approval and live activity delivery still need Windows verification.
+The Windows CI job tests both PowerShell installers with local CLI stubs.
+Installation with Orca Desktop, console approval and live activity delivery
+still require a separate Windows smoke test.
 Remote hosts and headless servers are unsupported.
 
 Use `orca-ide` on Linux and `orca` on macOS. On Linux, `/usr/bin/orca` is a
@@ -400,7 +404,12 @@ installers to `dist/` without publishing anything.
 Build `dist` first and verify `SHA256SUMS` as above. With Node 24, run the
 following from the repository root on a disposable Windows machine. The
 test creates a temporary profile, a loopback mirror and a local CLI stub.
-It requires no running desktop. On Linux use `TEST_POWERSHELL=pwsh node --test tests/windows-installer.cjs`.
+The workflow packages on Ubuntu with Bash and GNU tar, then passes the
+same verified `dist` to both Windows jobs. Neither packaging nor this test
+requires npm dependencies. Each shell runs both an executable and a batch
+stub under a profile with a directory junction. Short names are exercised
+when available. The test requires no running desktop. On Linux use
+`TEST_POWERSHELL=pwsh node --test tests/windows-installer.cjs`.
 
 ```powershell
 $env:TEST_POWERSHELL = 'powershell.exe'

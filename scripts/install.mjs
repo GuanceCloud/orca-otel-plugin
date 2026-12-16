@@ -14,6 +14,7 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  statSync,
   writeFileSync,
   renameSync,
   rmSync,
@@ -35,15 +36,26 @@ try {
   fail(error.message);
 }
 function sameSource(actual, expected) {
-  if (actual === expected) return true;
-  if (
-    process.platform !== "win32" ||
-    typeof actual !== "string" ||
-    actual.replaceAll("/", "\\").toLowerCase() !== expected.toLowerCase()
-  )
-    return false;
+  if (typeof actual !== "string") return false;
   try {
-    return realpathSync.native(actual) === realpathSync.native(expected);
+    // Only probe paths derived from staging. A CLI response could name a
+    // network share, a device or a local link pointing at a remote share.
+    const canonical = realpathSync.native(expected);
+    if (process.platform === "win32") {
+      if (![expected, canonical].every((path) => /^[a-z]:\\/i.test(path)))
+        return false;
+      actual = actual.replaceAll("/", "\\");
+    }
+    if (actual !== canonical && actual !== expected) return false;
+    const staged = statSync(expected, { bigint: true });
+    const resolved = statSync(canonical, { bigint: true });
+    return (
+      staged.isDirectory() &&
+      resolved.isDirectory() &&
+      staged.ino !== 0n &&
+      staged.dev === resolved.dev &&
+      staged.ino === resolved.ino
+    );
   } catch {
     return false;
   }

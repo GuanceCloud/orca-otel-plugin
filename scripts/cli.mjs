@@ -13,10 +13,13 @@ function windowsCLI(env) {
         .map((dir) => dir.replace(/^"(.*)"$/, "$1"))
         .filter(win32.isAbsolute);
   const extensions = /\.(exe|cmd)$/i.test(command) ? [""] : [".exe", ".cmd"];
-  for (const dir of dirs) {
-    for (const ext of extensions) {
+  for (const ext of extensions) {
+    for (const dir of dirs) {
       const path = win32.join(dir, command + ext);
-      if (statSync(path, { throwIfNoEntry: false })?.isFile()) return path;
+      if (!statSync(path, { throwIfNoEntry: false })?.isFile()) continue;
+      if (/\.cmd$/i.test(path) && !/^[a-z]:[\\/]/i.test(env.SystemRoot ?? ""))
+        throw Error("SystemRoot is required to run an Orca .cmd launcher.");
+      return path;
     }
   }
   throw Error("Orca IDE CLI unavailable. Check ORCA_CLI_COMMAND.");

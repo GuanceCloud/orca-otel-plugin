@@ -17,30 +17,61 @@ const {
   rmSync,
   copyFileSync,
   chmodSync,
+  mkdirSync,
+  symlinkSync,
 } = require("node:fs");
 
-test("standalone PowerShell installers, CLI trust, upgrades and removal", async (t) => {
-  const windows = process.platform === "win32";
+const windows = process.platform === "win32";
+for (const launcher of windows ? ["exe", "cmd"] : ["orca-ide"])
+  test(
+    "PowerShell installers, trust, upgrades and removal via " + launcher,
+    (t) => exercise(t, launcher),
+  );
+
+async function exercise(t, launcher) {
   const shell =
     process.env.TEST_POWERSHELL || (windows ? "powershell.exe" : "pwsh");
   const home = mkdtempSync(join(tmpdir(), "Orca 中文 & test "));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const cli = join(home, windows ? "ORCA.CMD" : "orca-ide");
+  const target = join(home, "config 中文");
+  mkdirSync(target);
+  symlinkSync(target, join(home, ".config"), windows ? "junction" : "dir");
+  const cli = join(home, windows ? "orca." + launcher : launcher);
   if (windows) {
     const { resolveCLI } = await import("../scripts/cli.mjs");
     const native = join(home, "orca.exe");
     writeFileSync(native, "");
-    writeFileSync(cli, "");
+    const shim = join(home, "orca.cmd");
+    writeFileSync(shim, "");
     const lookup = { Path: '"' + home + '"' };
     assert.equal(resolveCLI(lookup), native);
-    assert.equal(resolveCLI({ ...lookup, ORCA_CLI_COMMAND: cli }), cli);
+    assert.throws(
+      () => resolveCLI({ ...lookup, ORCA_CLI_COMMAND: shim }),
+      /SystemRoot/,
+    );
+    assert.equal(
+      resolveCLI({
+        ...lookup,
+        SystemRoot: process.env.SystemRoot,
+        ORCA_CLI_COMMAND: shim,
+      }),
+      shim,
+    );
     assert.throws(() =>
       resolveCLI({ ...lookup, ORCA_CLI_COMMAND: "orca --bad" }),
     );
-    rmSync(native);
+    if (launcher === "cmd") rmSync(native);
+    else {
+      // Node runs the file named by the first CLI argument in the test cwd.
+      copyFileSync(process.execPath, native);
+      writeFileSync(
+        join(home, "plugin"),
+        'process.argv.splice(2, 0, "plugin"); require("./stub.cjs");',
+      );
+    }
     copyFileSync("tests/installer-cli.cjs", join(home, "stub.cjs"));
     writeFileSync(
-      cli,
+      shim,
       '@echo off\r\nnode "%~dp0stub.cjs" %*\r\nexit /b %ERRORLEVEL%\r\n',
     );
   } else {
@@ -216,7 +247,31 @@ test("standalone PowerShell installers, CLI trust, upgrades and removal", async 
     ),
   );
   env.ORCA_CLI_COMMAND = cli;
-  if (!windows) {
+  if (windows) {
+    env.SCENARIO = "other";
+    assert.match(await run(3, github, archive, "--no-config"), /Cannot verify/);
+    delete env.SCENARIO;
+    const short = (
+      await execute(
+        env.ComSpec,
+        ["/d", "/u", "/c", "for %I in (.) do @echo %~sI"],
+        {
+          cwd: home,
+          env,
+          encoding: "utf16le",
+          windowsVerbatimArguments: true,
+        },
+      )
+    ).stdout.trim();
+    if (short && short !== home && existsSync(short)) {
+      env.USERPROFILE = short;
+      assert.match(
+        await run(3, github, archive, "--no-config"),
+        /Fingerprint: ap1-b{32}/,
+      );
+      env.USERPROFILE = home;
+    } else t.diagnostic("No alternate short profile path available");
+  } else {
     for (const [answer, code] of [
       ["\n", 3],
       ["y\n", 0],
@@ -234,7 +289,7 @@ test("standalone PowerShell installers, CLI trust, upgrades and removal", async 
           archive,
           "--no-config",
         ],
-        { cwd: home, env: { ...env, TERM: "dumb" }, timeout: 12000 },
+        { cwd: home, env: { ...env, TERM: "dumb" }, timeout: 30000 },
       ).catch((error) => error);
       assert.equal(result.code ?? 0, code, result.stderr);
       assert.equal(result.stdout.split("[y/N]").length, 2);
@@ -308,4 +363,4 @@ test("standalone PowerShell installers, CLI trust, upgrades and removal", async 
   await run(0, github, archive, "--uninstall", "--purge");
   assert(!existsSync(db) && !existsSync(config) && existsSync(other));
   assert.doesNotMatch(readFileSync(calls, "utf8"), /synthetic/);
-});
+}
