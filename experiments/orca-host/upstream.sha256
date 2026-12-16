@@ -1,0 +1,10 @@
+569dcba321cdbadbac75499a5942a5126d602801de56cd123c81b14d522a165c  src/main/codex/structured/turns/codex-structured-turn-start.ts
+d1e314cb8d3b5ac9b9e833cea20e047bcefc3b9399364c22a115737c40954954  src/main/codex/structured/turns/codex-structured-turn-steer.ts
+61fa287a3c32f47b13a589264b32014fbc2343e726e1d2e2596a757468e7622f  src/main/codex/structured/turns/codex-structured-message-options.ts
+2f5ee858cb03e17a055e796d8c344eb6524d70fe387e2cbdf19d8bcbc23f408a  src/main/codex/structured/session-lifecycle/codex-structured-session-adapter.ts
+d9cbddcccd9f06615932b6d69df4cc5acf1d9559a1b461bc089f27129c767b43  src/main/codex/structured/acquisition/codex-structured-acquisition-notification.ts
+fe2bc6029ad24add16d7e60b179c793fb3d9adeaf13473a7774c668a77577401  src/main/codex/app-server/codex-structured-thread-facts.ts
+4d076f52b3cabc8aa7b41486941bb89fb0b016caead24d7dec55aae916a92b52  src/main/bots/bot-chat-delivery.ts
+6dde2f967ba1640861900c6fe75c3e93fdb8a520d8220cdbdfbabc24f550296d  src/main/bots/bot-run-message-body.ts
+6cfe930c3e1657425bf05c77387d6d1896f17da0184c66831d17e0ecfbc25dd5  src/main/runtime/orchestration/turn-delivery/send-agent-turn.ts
+0a6b820debae11724c5f04b040efd9496d2a23b34adc23cd11b99ad7e3ff4a66  src/main/runtime/rpc/methods/orchestration/chat-task-delivery.ts
