@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
+  copyFileSync,
+  chmodSync,
   writeFileSync,
   readFileSync,
   existsSync,
@@ -14,7 +16,9 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { once } from "node:events";
-const exec = promisify(execFile);
+const execute = promisify(execFile);
+const exec = (file, args, options) =>
+  execute(file, args, { timeout: 15000, ...options });
 test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "test-orca-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -26,17 +30,9 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     XDG_CONFIG_HOME: join(home, "xdg"),
     CODEX_HOME: join(home, "empty"),
   };
-  writeFileSync(
-    cli,
-    `#!/usr/bin/env node
-const args=process.argv.slice(2)
-const pluginKey='local.guance-gtrace'
-if(args.includes('install')&&!args.includes('approved')){
- console.log(JSON.stringify({ok:false,error:{code:'approval_required',message:'Review access for '+pluginKey+' (agent:read) --approve abc123'}}));process.exit(3)
-}
-console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,contentHash:"a".repeat(64),version:"0.1.0",plugin:{status:"idle"},removed:true}}))`,
-    { mode: 0o700 },
-  );
+  copyFileSync("tests/installer-cli.cjs", cli);
+  chmodSync(cli, 0o700);
+  const fingerprint = "ap1-" + "b".repeat(32);
   await exec("bash", ["scripts/package.sh"], { env });
   await exec("sha256sum", ["-c", "SHA256SUMS"], { cwd: "dist", env });
   const requests = [];
@@ -91,13 +87,138 @@ console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,cont
     run("/", ...flags),
     (err) =>
       err.code === 3 &&
-      err.stderr.includes(
-        "Review access for Orca Telemetry (agent:read) --approve abc123",
-      ) &&
+      err.stderr.includes("Fingerprint: " + fingerprint) &&
+      err.stderr.includes("agent:read") &&
+      !err.stderr.includes("[y/N]") &&
       !err.stderr.includes("synthetic"),
   );
   assert(!existsSync(file));
-  const approve = ["--approve", "approved"];
+  const approve = ["--approve", fingerprint];
+  const calls = join(home, "calls");
+  const source = join(
+    home,
+    ".config/orca-otel-plugin/source-" + "a".repeat(64),
+  );
+  const first = ["plugin", "install", source, "--json"];
+  const retry = ["plugin", "install", source, ...approve, "--json"];
+  async function terminal(
+    answer,
+    scenario,
+    expected,
+    installs,
+    entry = "local",
+    extra = [],
+  ) {
+    writeFileSync(calls, "");
+    const start = requests.length;
+    const local = entry === "local";
+    const args = [...flags, ...extra];
+    if (local) args[0] = "dist/orca-otel-plugin.tar.gz";
+    const result = await exec(
+      "python3",
+      [
+        "tests/installer-pty.py",
+        answer,
+        "bash",
+        entry === "oss" ? "dist/install.sh" : "dist/install-release.sh",
+        ...args,
+      ],
+      {
+        timeout: 12000,
+        env: {
+          ...env,
+          SCENARIO: scenario,
+          ...(entry === "oss"
+            ? { OSS_ENDPOINT: base }
+            : {
+                ORCA_OTEL_GITHUB_RELEASE_BASE:
+                  base + "/releases/latest/download",
+              }),
+        },
+      },
+    ).catch((error) => error);
+    assert.equal(result.code ?? 0, expected, scenario + " " + result.stderr);
+    assert.doesNotMatch(
+      result.stdout + result.stderr,
+      /unsafe-command|synthetic|guance-gtrace/,
+    );
+    assert.equal(requests.length - start, local ? 0 : 2);
+    const log = readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      log.filter((call) => call[1] === "install"),
+      installs,
+    );
+    if (expected) assert(!log.some((call) => call[1] === "restart"));
+    return result.stdout;
+  }
+  for (const [answer, status] of [
+    ["n\n", 3],
+    ["\n", 3],
+    ["yes!\n", 3],
+    ["\x04", 3],
+    ["y\x04", 3],
+    ["\x03", 130],
+  ]) {
+    const output = await terminal(answer, "", status, [first]);
+    assert.match(
+      output,
+      /agent:read[\s\S]*Fingerprint: ap1-[b]{32}[\s\S]*\[y\/N\]/,
+    );
+    assert(output.includes(source));
+    assert(!existsSync(file));
+  }
+  for (const scenario of [
+    "missing",
+    "invalid",
+    "conflict",
+    "stale",
+    "identity",
+    "source",
+    "digest",
+    "access",
+    "list",
+    "error",
+    "pipe",
+    "explicit",
+  ]) {
+    const explicit = scenario === "explicit";
+    const output = await terminal(
+      scenario === "pipe" ? "pipe" : "yes\n",
+      scenario,
+      scenario === "error" ? 1 : 3,
+      scenario === "list"
+        ? []
+        : explicit
+          ? [["plugin", "install", source, "--approve", "old", "--json"]]
+          : [first],
+      "local",
+      explicit ? ["--approve", "old"] : [],
+    );
+    assert(!output.includes("[y/N]"));
+    assert(!existsSync(file));
+  }
+  const changed = await terminal("y\n", "changed", 3, [first, retry]);
+  assert.equal(changed.split("[y/N]").length, 2);
+  assert(changed.includes("ap1-" + "c".repeat(32)));
+  assert(!existsSync(file));
+  for (const entry of ["local", "oss", "github"]) {
+    await terminal(
+      entry === "oss" ? "y\n" : "YES\n",
+      "",
+      0,
+      [first, retry],
+      entry,
+    );
+    assert.equal(config().headers["X-Token"], "synthetic");
+    assert.deepEqual(config().resourceAttributes, {
+      env: "qa",
+      agent_name: "orca",
+    });
+    rmSync(file);
+  }
   const installed = await run("/agent_plugins/", ...flags, ...approve);
   assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.0\./);
   assert.equal(statSync(file).mode & 0o777, 0o600);
@@ -111,6 +232,10 @@ console.log(JSON.stringify({ok:true,result:{plugins:[{pluginKey}],pluginKey,cont
     captureContent: "none",
   };
   writeFileSync(file, JSON.stringify(before));
+  await terminal("n\n", "", 3, [first]);
+  assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
+  await terminal("y\n", "", 0, [first, retry], "local", ["--no-config"]);
+  assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await run(null, "0.1.0", "--no-config", ...approve);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await run(null, "latest", ...approve);

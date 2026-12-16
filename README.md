@@ -27,16 +27,24 @@ Keep `install-release.sh` for upgrades and removal.
 
 ### Approve the worker
 
-Exit code **3** means Orca needs approval. No settings have been written.
-Check the Orca Telemetry version, fingerprint and `agent:read` permission for
-status changes. The trusted worker runs with your OS account's privileges.
-Only if you accept, replace `FINGERPRINT` with the exact value Orca displayed
-and rerun in the same shell and directory.
+When Orca requests approval in an interactive terminal, review the version,
+local source folder, access and fingerprint before answering `[y/N]`.
+The trusted worker runs with your OS account's privileges. It uses
+`agent:read` to receive agent status changes. Only approve a source you trust.
 
-```bash
-bash install-release.sh latest --type gtrace \
-  --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN" --approve FINGERPRINT
-```
+Enter `y` or `yes` to retry the same install once with that fingerprint.
+The installer reuses the verified files. Press Enter to decline. Declining,
+closing input or interrupting the prompt leaves your settings unchanged.
+If the fingerprint changes, stop and review the new request.
+
+With redirected input or output, the installer does not prompt. Exit code
+**3** means approval is still required. After reviewing a verified request,
+you can append `--approve FINGERPRINT` to the original installer arguments,
+using the exact value shown. An explicit approval never triggers a prompt.
+If the request cannot be verified, check the plugin in Orca.
+
+The archive contains the approval logic. Older archives such as v0.1.0
+require the manual `--approve` step even with a newer download script.
 
 Run `unset GTRACE_TOKEN` when finished. Changes to files or permissions can
 require a new review.
@@ -59,8 +67,8 @@ From the directory containing the installer, update without changing any setting
 bash install-release.sh latest --no-config
 ```
 
-If Orca requests approval, review the new fingerprint and append
-`--approve FINGERPRINT` to the **upgrade** command.
+If Orca requests approval, [review the new request](#approve-the-worker).
+Keep `--no-config` when approving an upgrade manually.
 
 ## Uninstall
 
@@ -100,8 +108,7 @@ On macOS, substitute `shasum -a 256` for `sha256sum`.
 ### Local archive
 
 Keep the matching `.sha256` beside the archive. With the GTrace variables set,
-run the following command to skip downloads. If approval is required, append
-`--approve FINGERPRINT` to this same command after review.
+run the following command to skip downloads. The same [approval procedure](#approve-the-worker) applies.
 
 ```bash
 bash install-release.sh ./orca-otel-plugin-v0.1.0.tar.gz --type gtrace \
@@ -238,7 +245,7 @@ Failures and cancellations carry bounded `error.type` values. Waiting and blocke
 
 ## Development
 
-Start with an empty environment, a disposable home directory, separate XDG and Orca data directories and no inherited credentials. Node 24 runs TypeScript tests directly. The only npm dependencies are development dependencies. The installer tests require `sha256sum`. Obtain Orca types from the target host.
+Start with an empty environment, a disposable home directory, separate XDG and Orca data directories and no inherited credentials. Node 24 runs TypeScript tests directly. The only npm dependencies are development dependencies. The installer tests require `sha256sum` and Python 3.9+ for pseudo-terminal checks. Obtain Orca types from the target host.
 
 ```bash
 case "$(uname -s)" in
