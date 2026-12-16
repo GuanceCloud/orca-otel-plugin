@@ -4,7 +4,13 @@ import type { Change, Interval } from "./activity.ts";
 import type { Signal } from "./export.ts";
 
 const retention = 7 * 86400000;
-type Job = Interval & { signal: Signal; tries: number; owner: string };
+export const maxRetries = 3;
+export type Job = Interval & {
+  executor?: string;
+  signal: Signal;
+  tries: number;
+  owner: string;
+};
 export class Store {
   db: DatabaseSync;
   private prefix: string;
@@ -20,6 +26,21 @@ export class Store {
     PRIMARY KEY(pane,start,signal));
   CREATE INDEX IF NOT EXISTS due_idx ON jobs(due);
   `);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (
+        !this.db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('jobs') WHERE name='executor'",
+          )
+          .get()
+      )
+        this.db.exec("ALTER TABLE jobs ADD COLUMN executor TEXT");
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
     this.prune();
   }
   prune() {
@@ -27,7 +48,8 @@ export class Store {
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
   }
-  record(change: Change) {
+  record(change: Change, resolving = false) {
+    let queued: number | undefined;
     const e = { ...change, pane: this.prefix + change.pane };
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
@@ -40,11 +62,20 @@ export class Store {
         if (e.state === "working") start ??= e.at;
         if (e.state === "done") {
           if (start && e.outcome) {
+            queued = start;
             const insert = db.prepare(
-              "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created) VALUES (?,?,?,?,?,?)",
+              "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due) VALUES (?,?,?,?,?,?,?)",
             );
             for (const signal of ["traces", "metrics"])
-              insert.run(e.pane, start, e.at, e.outcome, signal, Date.now());
+              insert.run(
+                e.pane,
+                start,
+                e.at,
+                e.outcome,
+                signal,
+                Date.now(),
+                resolving ? Date.now() + 150 : 0,
+              );
           }
           start = null;
         }
@@ -56,17 +87,27 @@ export class Store {
         );
       }
       db.exec("COMMIT");
+      return queued;
     } catch (err) {
       db.exec("ROLLBACK");
       throw err;
     }
+  }
+  // Never relabel a pair after either job could have been claimed.
+  identify(pane: string, start: number, executor: string) {
+    this.db
+      .prepare(
+        `UPDATE jobs SET executor=?, due=0 WHERE pane=? AND start=?
+      AND 2=(SELECT count(*) FROM jobs WHERE pane=? AND start=? AND tries=0 AND owner IS NULL AND executor IS NULL)`,
+      )
+      .run(executor, this.prefix + pane, start, this.prefix + pane, start);
   }
   // A single atomic update acquires a lease. No transaction remains open during HTTP.
   claim(now = Date.now()) {
     const job = this.db
       .prepare(
         `UPDATE jobs SET owner=?,due=? WHERE rowid=(
-    SELECT rowid FROM jobs WHERE due<=? AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
+    SELECT rowid FROM jobs WHERE (due<=? OR (tries>${maxRetries} AND owner IS NULL)) AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
   ) RETURNING *`,
       )
       .get(randomUUID(), now + 30000, now, this.prefix.length, this.prefix) as
@@ -74,12 +115,17 @@ export class Store {
     if (job) job.pane = job.pane.slice(this.prefix.length);
     return job;
   }
-  finish(job: Job, success: boolean) {
-    if (success)
-      this.db.prepare("DELETE FROM jobs WHERE owner=?").run(job.owner);
-    else
-      this.db
-        .prepare("UPDATE jobs SET owner=NULL,tries=tries+1,due=? WHERE owner=?")
-        .run(Date.now() + Math.min(300000, 1000 * 2 ** job.tries), job.owner);
+  finish(job: Job, terminal: boolean) {
+    if (terminal || job.tries >= maxRetries) {
+      const result = this.db
+        .prepare("DELETE FROM jobs WHERE owner=?")
+        .run(job.owner);
+      return result.changes ? 0 : undefined;
+    }
+    const delay = 1000 * 2 ** job.tries;
+    const result = this.db
+      .prepare("UPDATE jobs SET owner=NULL,tries=tries+1,due=? WHERE owner=?")
+      .run(Date.now() + delay, job.owner);
+    return result.changes ? delay : undefined;
   }
 }

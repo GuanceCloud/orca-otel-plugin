@@ -156,9 +156,9 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
     const job = store.claim();
     const bodies = encode(job, config);
     assert.deepEqual(bodies, encode(job, config));
-    const ok = await send(job.signal, bodies[job.signal], config);
-    assert(ok);
-    store.finish(job, ok);
+    const { kind } = await send(job.signal, bodies[job.signal], config);
+    assert.equal(kind, "accepted");
+    store.finish(job, true);
   }
   assert(!store.claim());
   store.db.close();
@@ -281,4 +281,28 @@ test("retained jobs and open windows belong only to their original configuration
   assert.equal(restored.claim().signal, "traces");
   assert.equal(restored.claim().signal, "metrics");
   restored.db.close();
+});
+
+test("legacy migration and late lookup cannot change a leased pair", (t) => {
+  const file = fixture(t);
+  const previous = new Store(file, "fixture");
+  previous.db.exec("ALTER TABLE jobs DROP COLUMN executor");
+  previous.record(sanitize(event("pane", "working", 1)));
+  previous.record(sanitize(event("pane", "done", 2, "success")));
+  previous.db.close();
+  const db = new Store(file, "fixture");
+  const first = db.claim();
+  assert.equal(first.executor, null);
+  db.identify(first.pane, first.start, "codex");
+  assert.equal(db.claim().executor, null);
+  db.db.close();
+});
+
+test("log attribution leaves both OTLP payloads unchanged", () => {
+  const interval = { pane: "example", start: 1, end: 2, outcome: "success" };
+  const config = { enabled: true, endpoint: "http://127.0.0.1" };
+  assert.deepEqual(
+    encode({ ...interval, executor: "codex" }, config),
+    encode(interval, config),
+  );
 });

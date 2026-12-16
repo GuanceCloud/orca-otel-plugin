@@ -12,6 +12,9 @@ export type Interval = {
 export const hash = (...parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
+export const activityId = ({ pane, start }: Interval) =>
+  hash("orca.activity.v1", pane, start);
+
 // Keep the boundary here. Even queued events must contain no title, resume id or body.
 export function sanitize(event: Event) {
   const { paneKey, mainAgent: agent, receivedAt, state } = event;

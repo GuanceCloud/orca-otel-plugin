@@ -49,7 +49,7 @@ export function readConfig(): Config | undefined {
   }
 }
 
-export function resource(c: Config) {
+export function resource(c: Pick<Config, "resourceAttributes"> = {}) {
   const tags: Record<string, string> = {};
   for (const key of [
     "env",
