@@ -1,4 +1,4 @@
-import { resolveCLI } from "./cli.mjs";
+import { cliInvocation, resolveCLI } from "./cli.mjs";
 import { spawnSync } from "node:child_process";
 import { isatty } from "node:tty";
 import { homedir } from "node:os";
@@ -13,6 +13,7 @@ import {
   mkdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   writeFileSync,
   renameSync,
   rmSync,
@@ -22,7 +23,7 @@ const key = "local.guance-gtrace";
 const displayName = "Orca Telemetry";
 const root = join(homedir(), ".config", "orca-otel-plugin");
 const file = join(root, "gtrace.json");
-const plugin = fileURLToPath(new URL("../plugin/", import.meta.url));
+const plugin = fileURLToPath(new URL("../plugin", import.meta.url));
 function fail(message) {
   console.error(message);
   process.exit(1);
@@ -33,6 +34,21 @@ try {
 } catch (error) {
   fail(error.message);
 }
+function sameSource(actual, expected) {
+  if (actual === expected) return true;
+  if (
+    process.platform !== "win32" ||
+    typeof actual !== "string" ||
+    actual.replaceAll("/", "\\").toLowerCase() !== expected.toLowerCase()
+  )
+    return false;
+  try {
+    return realpathSync.native(actual) === realpathSync.native(expected);
+  } catch {
+    return false;
+  }
+}
+
 // Only render the structured request for this package. CLI messages, commands
 // and next steps may contain arguments that must never reach the terminal.
 function review(data, { source, contentHash, version }) {
@@ -45,7 +61,7 @@ function review(data, { source, contentHash, version }) {
     data.version !== version ||
     data.contentIdentity !== contentHash ||
     data.source?.kind !== "local-path" ||
-    data.source.path !== source ||
+    !sameSource(data.source.path, source) ||
     grants?.execution !== "trusted-worker" ||
     !Array.isArray(grants.capabilities) ||
     grants.capabilities.length !== 1 ||
@@ -84,9 +100,14 @@ function host(...args) {
 }
 
 function invoke(args, target) {
-  const run = spawnSync(cli, ["plugin", ...args, "--json"], {
+  const [command, argv, options] = cliInvocation(cli, [
+    "plugin",
+    ...args,
+    "--json",
+  ]);
+  const run = spawnSync(command, argv, {
     encoding: "utf8",
-    env: { ...process.env, ORCA_CLI_COMMAND: cli },
+    ...options,
   });
   if (run.error) fail("Orca CLI unavailable. Set ORCA_CLI_COMMAND.");
   const response = JSON.parse(run.stdout);

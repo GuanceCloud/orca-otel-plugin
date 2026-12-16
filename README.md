@@ -25,6 +25,59 @@ curl -fsSL https://github.com/GuanceCloud/orca-otel-plugin/releases/latest/downl
 The installer downloads the archive and checks its SHA-256 before extraction.
 Keep `install-release.sh` for upgrades and removal.
 
+### Native Windows Desktop
+
+Use Windows PowerShell 5.1 or PowerShell 7, Node.js 24 and the matching
+Windows Orca IDE CLI. The Windows installers are in this checkout. The
+published v0.1.0 archive predates Windows CLI support. Until a release
+includes these scripts and the updated archive, use a local build from
+`npm run package` in Bash and copy `dist` to Windows.
+
+From that folder, verify the installer against a trusted copy of
+`SHA256SUMS` with `Get-FileHash .\install-release.ps1 -Algorithm SHA256`.
+Keep the archive and its matching `.sha256` together. A checksum from the
+same server detects corruption but cannot authenticate the publisher.
+Set `$env:GTRACE_ENDPOINT` to your HTTPS base URL and run the following
+in a terminal. The token prompt hides input. Keep transcripts and tracing off.
+
+```powershell
+$token = Read-Host 'GTrace token' -AsSecureString
+try {
+    .\install-release.ps1 .\orca-otel-plugin.tar.gz --type gtrace `
+        --endpoint $env:GTRACE_ENDPOINT `
+        --x-token ([System.Net.NetworkCredential]::new('', $token).Password) `
+        --tag env=prod --tag agent_name=orca
+} finally {
+    $token.Dispose()
+}
+```
+
+Each script runs independently. For a Windows-capable release, replace the
+local path with `latest` or its version, with or without the leading `v`.
+`install-release.ps1` follows the GitHub mirror rules below. `install.ps1`
+uses `OSS_ENDPOINT` or `https://static.guance.com/agent_plugins`.
+Both accept `--oss-endpoint URL` to override the download root. Trust the
+mirror before use. The same [approval](#approve-the-worker) and exit codes
+apply. Check `$LASTEXITCODE` after invoking the script.
+
+```powershell
+# Choose one operation and keep the local archive available.
+.\install-release.ps1 .\orca-otel-plugin.tar.gz --no-config
+.\install-release.ps1 .\orca-otel-plugin.tar.gz --disable
+.\install-release.ps1 .\orca-otel-plugin.tar.gz --enable
+.\install-release.ps1 .\orca-otel-plugin.tar.gz --uninstall
+# Add --purge to --uninstall only to remove private configuration and activity state.
+```
+
+The installer and worker both use `%USERPROFILE%\.config\orca-otel-plugin`.
+Use the same Windows account for both and restrict access to that directory.
+The private JSON file contains the token in plaintext. The installer looks for
+`orca.exe` then `orca.cmd` in each PATH directory. For a custom installation
+set `$env:ORCA_CLI_COMMAND` to the full trusted CLI path, such as
+`'D:\Apps\Orca Desktop\resources\bin\orca.exe'`. Use the CLI in
+`resources\bin`, not the desktop executable. Spaces require no extra quotes
+inside the variable.
+
 ### Approve the worker
 
 When Orca requests approval in an interactive terminal, review the version,
@@ -117,7 +170,7 @@ bash install-release.sh ./orca-otel-plugin-v0.1.0.tar.gz --type gtrace \
 
 ### Mirrors
 
-Use the released scripts. The scripts in this checkout lack `--oss-endpoint` and the
+For Unix, use the released scripts. The Bash scripts in this checkout lack `--oss-endpoint` and the
 full GitHub release root handling shipped in v0.1.0. To update from a trusted
 static mirror, set `STATIC_BASE` to its root.
 
@@ -202,10 +255,15 @@ still complete at the original destination.
 
 ## Troubleshooting
 
-The release installer needs Bash, curl, tar and either `sha256sum` or `shasum`.
+The Unix release installer needs Bash, curl, tar and either `sha256sum` or `shasum`.
 Linux x64 has been tested with Orca Desktop. Only CLI lookup has been simulated
-for macOS. Desktop installation on macOS and ARM64 remains unverified. Windows,
-remote hosts and headless servers are unsupported.
+for macOS. Desktop installation on macOS and ARM64 remains unverified.
+Orca has [Windows worker support](https://github.com/stablyai/orca/blob/7ed91dcfafe5287ea6f325595ee3ee5b905fdf8a/src/main/plugins/workers/parent-process/plugin-worker-env.ts),
+a [native CLI launcher](https://github.com/stablyai/orca/blob/7ed91dcfafe5287ea6f325595ee3ee5b905fdf8a/resources/win32/bin/orca.cmd)
+and a shared [worker event API](https://github.com/stablyai/orca/blob/7ed91dcfafe5287ea6f325595ee3ee5b905fdf8a/docs/reference/plugin-host-api.md#events).
+PowerShell bootstrap tests use a stub CLI on Linux. Native Windows installation,
+console approval and live activity delivery still need Windows verification.
+Remote hosts and headless servers are unsupported.
 
 Use `orca-ide` on Linux and `orca` on macOS. On Linux, `/usr/bin/orca` is a
 screen reader. The installer rejects that executable and its symlinks. If needed, export
@@ -336,3 +394,24 @@ Use the extracted plugin for inspection because Orca rejects symlinks in
 `node_modules`. Run synthetic events only on a disposable desktop with a
 loopback receiver. Packaging writes both archives, checksums and the checkout's
 installers to `dist/` without publishing anything.
+
+### Windows installer regression
+
+Build `dist` first and verify `SHA256SUMS` as above. With Node 24, run the
+following from the repository root on a disposable Windows machine. The
+test creates a temporary profile, a loopback mirror and a local CLI stub.
+It requires no running desktop. On Linux use `TEST_POWERSHELL=pwsh node --test tests/windows-installer.cjs`.
+
+```powershell
+$env:TEST_POWERSHELL = 'powershell.exe'
+node --test tests/windows-installer.cjs
+$env:TEST_POWERSHELL = 'pwsh.exe'
+node --test tests/windows-installer.cjs
+```
+
+For a native console smoke test, use an isolated Windows account and disposable
+Orca Desktop profile with a loopback collector and synthetic token. Verify
+Enter declines with exit 3 and no new configuration. Review the fingerprint
+before testing a single affirmative retry. Confirm an enabled plugin and
+both signals for a synthetic working-to-done interval. Repeat with the native
+launcher and its bundled `.cmd` shim, then uninstall and purge the test data.
