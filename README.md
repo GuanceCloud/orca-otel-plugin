@@ -218,8 +218,20 @@ If delivery stops, check that `enabled` is true in the private configuration.
 
 ### Delivery logs
 
-Read the worker log with `orca-ide plugin logs local.guance-gtrace --json`
-(on macOS use `orca`). Look for `Startup: ready`. If configuration is unavailable
+Orca manages recent plugin logs. The plugin writes no separate `.log` file.
+`activity.sqlite` stores the delivery queue.
+
+Run the command for your platform. Append `--json` for JSON output.
+
+```bash
+# Linux
+orca-ide plugin logs local.guance-gtrace
+
+# macOS
+orca plugin logs local.guance-gtrace
+```
+
+Look for `Startup: ready`. If configuration is unavailable
 or disabled, or storage cannot open, fix it and restart the worker. A change
 to the queue ID, destination or headers pauses the running worker until you
 restore the original settings or restart with the new configuration.
