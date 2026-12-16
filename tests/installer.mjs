@@ -9,6 +9,8 @@ import {
   existsSync,
   rmSync,
   statSync,
+  symlinkSync,
+  mkdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
@@ -20,8 +22,13 @@ const execute = promisify(execFile);
 const exec = (file, args, options) =>
   execute(file, args, { timeout: 15000, ...options });
 test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "test-orca-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), "test-orca-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const home = join(dir, "linked home");
+  mkdirSync(join(dir, "profile"));
+  symlinkSync(join(dir, "profile"), home);
+  mkdirSync(join(home, "real config"));
+  symlinkSync(join(home, "real config"), join(home, ".config"));
   const cli = join(home, "fake-orca");
   const env = {
     HOME: home,
@@ -177,6 +184,11 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     "stale",
     "identity",
     "source",
+    "other",
+    "relative",
+    "network",
+    "nul",
+    "gone",
     "digest",
     "access",
     "list",

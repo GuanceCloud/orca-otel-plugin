@@ -32,10 +32,20 @@ if (
     approveFlag: "--approve " + approvalFingerprint,
     command: "unsafe-command --x-token synthetic",
   };
+  if (operation === "install")
+    data.source.path = require("node:fs").realpathSync.native(path);
   if (SCENARIO === "missing") delete data.approvalFingerprint;
   if (SCENARIO === "invalid") data.approvalFingerprint = "ap1-invalid";
   if (SCENARIO === "conflict") data.approveFlag = "--approve other";
   if (SCENARIO === "identity") data.pluginKey = "local.other";
+  if (SCENARIO === "other") data.source.path = HOME;
+  if (SCENARIO === "relative") data.source.path = ".";
+  if (SCENARIO === "network") data.source.path = "\\\\invalid.test\\share";
+  if (SCENARIO === "nul") data.source.path = path + "\0";
+  if (SCENARIO === "gone") {
+    data.source.path = path;
+    require("node:fs").renameSync(path, path + "-gone");
+  }
   if (SCENARIO === "source") data.source.path += "-other";
   if (SCENARIO === "digest") data.contentIdentity = "d".repeat(64);
   if (SCENARIO === "access") data.grants.capabilities.push({ kind: "other" });

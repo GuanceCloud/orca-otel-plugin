@@ -22,7 +22,7 @@ if pid == 0:
     os.execvp(command[0], command)
 
 signal.signal(signal.SIGALRM, timeout)
-signal.alarm(8)
+signal.alarm(25 if command[0] != "bash" else 8)
 try:
     output = b""
     while True:

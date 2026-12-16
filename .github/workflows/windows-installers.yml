@@ -1,0 +1,52 @@
+name: Windows installers
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - shell: bash
+        run: |
+          bash scripts/package.sh
+          cd dist
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: package
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell.exe, pwsh.exe]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+          path: dist
+      - name: Exercise both installers and launchers
+        shell: pwsh
+        env:
+          TEST_POWERSHELL: ${{ matrix.shell }}
+        run: node --test tests/windows-installer.cjs
