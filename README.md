@@ -4,7 +4,7 @@ A native TypeScript trusted worker for Orca Desktop 1.4.299 or newer. It observe
 
 ## Install
 
-The Unix installers require a running local Orca desktop with plugins turned on, Node 24, Bash, curl, tar and sha256sum or shasum. Linux x64 was exercised. Windows, remote hosts and headless servers are unsupported. The installer and Connector resolve ORCA_CLI_COMMAND as one executable path or command name. An invalid override is an error. Without it Linux looks up only `orca-ide` and macOS looks up `orca`. Linux rejects the system screen reader at /usr/bin/orca and links to it. An explicit IDE shim named orca is supported. Use a trusted release and a trusted network. The adjacent SHA-256 file detects corruption but does not authenticate a compromised server.
+The Unix installers require a running local Orca desktop with plugins turned on, Node 24, Bash, curl, tar and sha256sum or shasum. The archive contains portable TypeScript. Linux x64 was exercised. The macOS CLI lookup is tested with fixtures only. ARM64 and macOS desktop installs have not been verified. Windows, remote hosts and headless servers are unsupported. The installer and Connector resolve ORCA_CLI_COMMAND as one executable path or command name. An invalid override is an error. Without it Linux looks up only `orca-ide` and macOS looks up `orca`. Linux rejects the system screen reader at /usr/bin/orca and links to it. An explicit IDE shim named orca is supported. Use a trusted release and a trusted network. The adjacent SHA-256 file detects corruption but does not authenticate a compromised server.
 
 Set `GTRACE_ENDPOINT` to the base URL of your OTLP endpoint and `GTRACE_TOKEN` to your access token. Run the installer from the release directory with the archive and its matching `.sha256` file.
 
@@ -18,10 +18,28 @@ Orca requires approval for **Orca Telemetry**. Review the source, the trusted wo
 
 Use the Connector agent `orca` with the [plugin repository](https://github.com/GuanceCloud/orca-otel-plugin). The shell entry points in scripts/ are shipped at the asset root.
 
-- GitHub uses install-release.sh with latest or a positional version such as v0.1.0. ORCA_OTEL_GITHUB_RELEASE_BASE selects a release asset directory, including a pinned releases/download/tag URL.
+- GitHub uses install-release.sh with latest or a positional version such as v0.1.0. ORCA_OTEL_GITHUB_RELEASE_BASE selects a release asset directory, including a pinned releases/download/tag URL. Otherwise OSS_ENDPOINT takes precedence over the default GitHub URL.
 - OSS uses install.sh and OSS_ENDPOINT pointing at the static root or its agent_plugins directory. The resolved directory is `<static-base>/agent_plugins/orca-otel-plugin/`. With install-release.sh an explicit ORCA_OTEL_GITHUB_RELEASE_BASE wins over OSS_ENDPOINT, including when the first argument is latest.
+- Both accept a GitHub root ending in /releases or /releases/latest/download and select the requested version. A directory ending in /releases/download/TAG stays pinned, even for latest. Pass --oss-endpoint URL after the version to override both environment variables for one download. Local archives bypass all download roots.
 - Both take `latest --type gtrace --endpoint URL --x-token TOKEN --tag KEY=VALUE` with repeatable tags. There is no profile or variant. Avoid recording arguments in shell history or logs. The token can be visible to local process inspectors.
 - Update with `latest --no-config` to leave the file untouched. To merge settings, omit --no-config and pass only the overrides. Choose --disable or --enable for the telemetry switch. Inspect with `obs-agent-connector status orca`. Host status disabled may require fresh approval to enable even when needsReconsent is false. The Connector reports the host state separately from the telemetry switch. The installer restarts only this worker after writing settings.
+
+For a pinned GitHub install, download and review the script first. Compare its digest with a trusted copy of SHA256SUMS. In a shell with GTRACE_ENDPOINT and GTRACE_TOKEN set, run:
+
+```bash
+unset OSS_ENDPOINT ORCA_OTEL_GITHUB_RELEASE_BASE
+base=https://github.com/GuanceCloud/orca-otel-plugin/releases/download/v0.1.0
+curl -fsSL "$base/install-release.sh" -o install-release.sh
+bash install-release.sh v0.1.0 --type gtrace --endpoint "$GTRACE_ENDPOINT" \
+  --x-token "$GTRACE_TOKEN" --tag env=prod --tag agent_name=orca
+```
+
+For upgrades, choose one source. The static example requires an existing mirror with the same assets.
+
+```bash
+bash install-release.sh latest --no-config
+bash install.sh v0.1.0 --oss-endpoint "$STATIC_BASE" --no-config
+```
 
 ## Removal and retained data
 
