@@ -31,6 +31,42 @@ function attrs(id: number, map: Record<string, string>) {
   );
 }
 
+function request(c: Config, content: Buffer) {
+  const resourceMessage = field(1, ...attrs(1, resource(c)));
+  const scope = field(1, field(1, "orca-otel-plugin"));
+  return field(1, resourceMessage, field(2, scope, field(2, content)));
+}
+
+export function encodeTrace(
+  span: {
+    traceId: string;
+    spanId: string;
+    parentSpanId?: string;
+    start: bigint;
+    end: bigint;
+    fields: Record<string, string>;
+    statusCode: 0 | 1 | 2;
+  },
+  c: Config,
+) {
+  return request(
+    c,
+    Buffer.concat([
+      field(1, Buffer.from(span.traceId, "hex")),
+      field(2, Buffer.from(span.spanId, "hex")),
+      ...(span.parentSpanId
+        ? [field(4, Buffer.from(span.parentSpanId, "hex"))]
+        : []),
+      field(5, "invoke_agent"),
+      scalar(6, 1),
+      fixed(7, span.start),
+      fixed(8, span.end),
+      ...attrs(9, span.fields),
+      field(15, scalar(3, span.statusCode)),
+    ]),
+  );
+}
+
 export function encode(activity: Interval, c: Config) {
   const { start, end, outcome } = activity;
   const id = activityId(activity);
@@ -49,21 +85,14 @@ export function encode(activity: Interval, c: Config) {
       ...(!ok ? { "error.type": "orca." + outcome } : {}),
     },
   };
-  const resourceMessage = field(1, ...attrs(1, resource(c)));
-  const scope = field(1, field(1, "orca-otel-plugin"));
-  const request = (content: Buffer) =>
-    field(1, resourceMessage, field(2, scope, field(2, content)));
-  const traces = request(
-    Buffer.concat([
-      field(1, Buffer.from(id.slice(0, 32), "hex")),
-      field(2, Buffer.from(id.slice(32, 48), "hex")),
-      field(5, "invoke_agent"),
-      scalar(6, 1),
-      fixed(7, span.start),
-      fixed(8, span.end),
-      ...attrs(9, span.fields),
-      field(15, scalar(3, ok ? 1 : 2)),
-    ]),
+  const traces = encodeTrace(
+    {
+      ...span,
+      traceId: id.slice(0, 32),
+      spanId: id.slice(32, 48),
+      statusCode: ok ? 1 : 2,
+    },
+    c,
   );
   const duration = Number(span.end - span.start) / 1e9;
   const bounds = [1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200];
@@ -82,6 +111,7 @@ export function encode(activity: Interval, c: Config) {
     ...bounds.map((b) => fixed(7, b)),
   );
   const metrics = request(
+    c,
     Buffer.concat([
       field(1, "gen_ai.workflow.duration"),
       field(3, "s"),
