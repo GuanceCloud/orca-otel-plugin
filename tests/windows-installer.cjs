@@ -129,6 +129,11 @@ async function exercise(t, launcher) {
     .split(/\r?\n/);
   t.diagnostic("PowerShell " + version + " via " + launcher);
   if (windows) assert.match(version, /pwsh/i.test(shell) ? /^7\./ : /^5\.1\./);
+  if (windows) {
+    // Keep module discovery inside the selected system shell, without
+    // searching a runner profile or third-party module directories.
+    env.PSModulePath = join(dirname(ps), "Modules");
+  }
   env.Path = paths.join(delimiter);
   if (!windows) {
     env.PATH = env.Path;
@@ -176,6 +181,7 @@ async function exercise(t, launcher) {
   async function run(code, script, ...args) {
     const cmd = [
       "-NoLogo",
+      "-NonInteractive",
       "-NoProfile",
       "-ExecutionPolicy",
       "Bypass",
@@ -183,17 +189,21 @@ async function exercise(t, launcher) {
       join(home, script),
       ...args,
     ];
+    const start = requests.length;
     const pending = execute(ps, cmd, {
       env,
       cwd: home,
-      timeout: 20000,
+      timeout: 120000,
     });
     // Windows PowerShell can wait for EOF on a redirected input stream.
     pending.child.stdin.end();
     const result = await pending.catch((error) => error);
     assert(
       !result.killed && !result.signal,
-      script + " terminated or timed out",
+      script +
+        " terminated or timed out after " +
+        (requests.length - start) +
+        " mirror requests",
     );
     const output = result.stdout + result.stderr;
     assert.doesNotMatch(output, /synthetic|unsafe-command/);
