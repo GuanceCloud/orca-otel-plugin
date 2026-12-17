@@ -5,7 +5,7 @@ const [, operation, path, flag, value] = args;
 const { HOME, SCENARIO } = process.env;
 const pluginKey = "local.guance-gtrace";
 const contentHash = "a".repeat(64);
-const version = "0.1.1";
+const version = "0.1.2";
 const fingerprint = "ap1-" + "b".repeat(32);
 appendFileSync(HOME + "/calls", JSON.stringify(args) + "\n");
 

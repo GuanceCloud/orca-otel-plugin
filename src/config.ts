@@ -85,7 +85,7 @@ export function resource(c: Pick<Config, "resourceAttributes"> = {}) {
     "service.name": "gtrace-orca",
     "telemetry.sdk.language": "nodejs",
     "telemetry.sdk.name": "gtrace",
-    "telemetry.sdk.version": "0.1.1",
+    "telemetry.sdk.version": "0.1.2",
     agent_runtime: "orca",
     agent_name: "orca",
     ...tags,

@@ -4,7 +4,7 @@
   "id": "guance-gtrace",
   "name": "Orca Telemetry",
   "description": "Exports confirmed Orca pane activity or authorized Worker dispatches to a configured OTLP endpoint.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "engines": {"orca": ">=1.4.299"},
   "main": "src/main.ts",
   "capabilities": [{"kind":"agent:read"}],

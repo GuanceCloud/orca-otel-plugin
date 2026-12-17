@@ -61,7 +61,7 @@ test(
     const log = join(home, "calls");
     const script = `#!/bin/sh
 echo "$0 $2" >>"$HOME/calls"
-echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"pluginKey":"local.guance-gtrace","contentHash":"${"b".repeat(64)}","version":"0.1.1","plugin":{"status":"idle"},"removed":true}}'
+echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"pluginKey":"local.guance-gtrace","contentHash":"${"b".repeat(64)}","version":"0.1.2","plugin":{"status":"idle"},"removed":true}}'
 `;
     const invoke = (options, ...args) =>
       execFileSync(
