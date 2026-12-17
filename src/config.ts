@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 export const root = () => join(homedir(), ".config", "orca-otel-plugin");
 export type Config = {
   enabled: boolean;
+  workers?: import("./dispatch.ts").Workers;
+  captureContent?: string;
   queueId?: string;
   endpoint: string;
   tracePath?: string;
@@ -41,6 +43,16 @@ export function readConfig(): Config | undefined {
   try {
     const c = JSON.parse(readFileSync(join(root(), "gtrace.json"), "utf8"));
     if (c.enabled !== true) return;
+    if (c.headers !== undefined) {
+      if (
+        !c.headers ||
+        typeof c.headers !== "object" ||
+        Array.isArray(c.headers) ||
+        Object.values(c.headers).some((v) => typeof v !== "string")
+      )
+        return;
+      new Headers(c.headers);
+    }
     url(c, "traces");
     url(c, "metrics");
     return c;
@@ -73,7 +85,7 @@ export function resource(c: Pick<Config, "resourceAttributes"> = {}) {
     "service.name": "gtrace-orca",
     "telemetry.sdk.language": "nodejs",
     "telemetry.sdk.name": "gtrace",
-    "telemetry.sdk.version": "0.1.0",
+    "telemetry.sdk.version": "0.1.1",
     agent_runtime: "orca",
     agent_name: "orca",
     ...tags,

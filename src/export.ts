@@ -67,7 +67,36 @@ export function encodeTrace(
   );
 }
 
-export function encode(activity: Interval, c: Config) {
+function workerFields(
+  worker: import("./dispatch.ts").Dispatch["worker"],
+  c: Config,
+) {
+  const fields = { ...worker.fields };
+  if (c.captureContent === "worker")
+    for (const k of ["input", "output"] as const) {
+      const value = worker[k];
+      if (!value) continue;
+      fields[k] = value;
+      fields["gtrace.observation." + k] = value;
+      fields[k + "_preview"] = Array.from(value).slice(0, 160).join("");
+      fields[k + "_length"] = String(Array.from(value).length);
+      fields["orca." + k + ".source"] =
+        k === "input" ? "task.spec" : "worker_report";
+      fields["gen_ai." + k + ".messages"] = JSON.stringify([
+        {
+          role: k === "input" ? "user" : "assistant",
+          parts: [{ type: "text", content: value }],
+        },
+      ]);
+    }
+  if (fields.output) fields["gen_ai.output.type"] = "text";
+  return fields;
+}
+export function encode(
+  activity: Interval & { worker?: import("./dispatch.ts").Dispatch["worker"] },
+  c: Config,
+) {
+  const worker = activity.worker;
   const { start, end, outcome } = activity;
   const id = activityId(activity);
   const ok = outcome === "success";
@@ -77,8 +106,9 @@ export function encode(activity: Interval, c: Config) {
     end: BigInt(end) * 1000000n,
     fields: {
       "gen_ai.operation.name": "invoke_agent",
-      "orca.activity.id": id,
-      "orca.scope": "pane_activity",
+      ...(worker
+        ? workerFields(worker, c)
+        : { "orca.activity.id": id, "orca.scope": "pane_activity" }),
       "orca.outcome": outcome,
       status: ok ? "ok" : "error",
       final_status,
@@ -88,8 +118,9 @@ export function encode(activity: Interval, c: Config) {
   const traces = encodeTrace(
     {
       ...span,
-      traceId: id.slice(0, 32),
-      spanId: id.slice(32, 48),
+      traceId: worker?.traceId ?? id.slice(0, 32),
+      spanId: worker?.spanId ?? id.slice(32, 48),
+      parentSpanId: worker?.parentSpanId,
       statusCode: ok ? 1 : 2,
     },
     c,
@@ -100,6 +131,7 @@ export function encode(activity: Interval, c: Config) {
   const point = field(
     1,
     ...attrs(9, {
+      ...(worker ? { "orca.scope": "worker_dispatch" } : {}),
       final_status: span.fields.final_status,
       status: span.fields.status === "ok" ? "completed" : "error",
     }),
@@ -121,18 +153,24 @@ export function encode(activity: Interval, c: Config) {
   return { traces, metrics };
 }
 export type Signal = "traces" | "metrics";
-export async function send(signal: Signal, body: Buffer, c: Config) {
+export async function send(
+  signal: Signal,
+  body: Buffer,
+  c: Config,
+  cancel?: AbortSignal,
+) {
   try {
     const headers = new Headers(c.headers);
     headers.set("content-type", "application/x-protobuf");
+    const timeout = AbortSignal.timeout(
+      Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
+    );
     const res = await fetch(url(c, signal), {
       method: "POST",
       redirect: "error",
       headers,
       body: new Uint8Array(body),
-      signal: AbortSignal.timeout(
-        Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
-      ),
+      signal: cancel ? AbortSignal.any([timeout, cancel]) : timeout,
     });
     const status = res.status;
     if (!res.ok) {

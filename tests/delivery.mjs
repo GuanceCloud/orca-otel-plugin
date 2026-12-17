@@ -407,7 +407,7 @@ test("concurrent identical failures retain individual sources across restart", a
   );
   assert(
     logs.includes(
-      "[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.0",
+      "[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.1",
     ),
   );
   for (const [i, id] of terminals.entries()) {

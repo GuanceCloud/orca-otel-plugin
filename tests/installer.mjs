@@ -232,7 +232,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     rmSync(file);
   }
   const installed = await run("/agent_plugins/", ...flags, ...approve);
-  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.0\./);
+  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.1\./);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(config().headers["X-Token"], "synthetic");
   assert.equal(config().resourceAttributes.env, "qa");
@@ -240,6 +240,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     ...config(),
     enabled: false,
     custom: 9,
+    workers: { runId: "run_aaaaaaaaaaaa", cli: "/opt/bin/orca-ide" },
     tracePath: "v1/traces",
     captureContent: "none",
   };
@@ -248,7 +249,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await terminal("y\n", "", 0, [first, retry], "local", ["--no-config"]);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
-  await run(null, "0.1.0", "--no-config", ...approve);
+  await run(null, "0.1.1", "--no-config", ...approve);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await run(null, "latest", ...approve);
   assert.deepEqual(config(), before);
@@ -265,7 +266,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   );
   assert(
     requests.includes(
-      "/releases/download/v0.1.0/orca-otel-plugin-v0.1.0.tar.gz",
+      "/releases/download/v0.1.1/orca-otel-plugin-v0.1.1.tar.gz",
     ),
   );
   assert(
@@ -277,14 +278,66 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     {
       env: {
         ...env,
-        ORCA_OTEL_GITHUB_RELEASE_BASE: base + "/releases/download/v0.1.0-rc1",
+        ORCA_OTEL_GITHUB_RELEASE_BASE: base + "/releases/download/v0.1.1-rc1",
         OSS_ENDPOINT: base + "/stale",
       },
     },
   );
   assert(
-    requests.includes("/releases/download/v0.1.0-rc1/orca-otel-plugin.tar.gz"),
+    requests.includes("/releases/download/v0.1.1-rc1/orca-otel-plugin.tar.gz"),
   );
+  for (const entry of ["install.sh", "install-release.sh"]) {
+    const script = "dist/" + entry;
+    const help = await exec("bash", [script, "--help"], { env });
+    assert.match(help.stdout, /--oss-endpoint/);
+    const options = {
+      env: {
+        ...env,
+        OSS_ENDPOINT: base + "/stale",
+        ORCA_OTEL_GITHUB_RELEASE_BASE: base + "/ignored",
+      },
+    };
+    await exec(
+      "bash",
+      [
+        script,
+        "v0.1.1",
+        "--no-config",
+        "--oss-endpoint",
+        base + "/mirror/releases/",
+        ...approve,
+      ],
+      options,
+    );
+    assert.deepEqual(
+      requests.slice(-2),
+      ["", ".sha256"].map(
+        (suffix) =>
+          "/mirror/releases/download/v0.1.1/orca-otel-plugin-v0.1.1.tar.gz" +
+          suffix,
+      ),
+    );
+    await exec(
+      "bash",
+      [
+        script,
+        "latest",
+        "--oss-endpoint=" + base + "/agent_plugins/orca-otel-plugin/",
+        "--no-config",
+        ...approve,
+      ],
+      options,
+    );
+    assert.equal(
+      requests.at(-1),
+      "/agent_plugins/orca-otel-plugin/orca-otel-plugin.tar.gz.sha256",
+    );
+    await exec(
+      "bash",
+      [script, "./dist/orca-otel-plugin.tar.gz", "--no-config", ...approve],
+      options,
+    );
+  }
   assert(config().queueId);
   const removed = await run(null, "latest", "--uninstall");
   assert.equal(removed.stdout.trim(), "Removed Orca Telemetry");

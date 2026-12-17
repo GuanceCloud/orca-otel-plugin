@@ -1,3 +1,4 @@
+import type { Dispatch } from "./dispatch.ts";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { Change, Interval } from "./activity.ts";
@@ -6,6 +7,7 @@ import type { Signal } from "./export.ts";
 const retention = 7 * 86400000;
 export const maxRetries = 3;
 export type Job = Interval & {
+  worker?: Dispatch["worker"];
   executor?: string;
   signal: Signal;
   tries: number;
@@ -20,10 +22,12 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec(`
   PRAGMA busy_timeout=150;
+  PRAGMA secure_delete=ON;
   CREATE TABLE IF NOT EXISTS panes(pane TEXT PRIMARY KEY, last INTEGER, start INTEGER, touched INTEGER);
   CREATE TABLE IF NOT EXISTS jobs(pane TEXT,start INTEGER,end INTEGER,outcome TEXT,signal TEXT,
     tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0, owner TEXT, created INTEGER,
     PRIMARY KEY(pane,start,signal));
+  CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,trace TEXT,span TEXT);
   CREATE INDEX IF NOT EXISTS due_idx ON jobs(due);
   `);
     this.db.exec("BEGIN IMMEDIATE");
@@ -36,6 +40,14 @@ export class Store {
           .get()
       )
         this.db.exec("ALTER TABLE jobs ADD COLUMN executor TEXT");
+      if (
+        !this.db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('jobs') WHERE name='dispatch'",
+          )
+          .get()
+      )
+        this.db.exec("ALTER TABLE jobs ADD COLUMN dispatch TEXT");
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -47,6 +59,56 @@ export class Store {
     const before = Date.now() - retention;
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
+  }
+  dispatched(id: string) {
+    return this.db
+      .prepare(
+        "SELECT trace AS traceId,span AS spanId FROM dispatches WHERE id=?",
+      )
+      .get(this.prefix + id) as { traceId: string; spanId: string } | undefined;
+  }
+  enqueue(d: Dispatch) {
+    const id = this.prefix + d.pane;
+    const db = this.db;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const inserted = db
+        .prepare("INSERT OR IGNORE INTO dispatches VALUES(?,?,?)")
+        .run(id, d.worker.traceId, d.worker.spanId);
+      if (inserted.changes) {
+        const insert = db.prepare(
+          "INSERT INTO jobs(pane,start,end,outcome,signal,created,dispatch) VALUES(?,?,?,?,?,?,?)",
+        );
+        for (const signal of ["traces", "metrics"]) {
+          const worker =
+            signal === "traces"
+              ? d.worker
+              : { ...d.worker, input: undefined, output: undefined };
+          insert.run(
+            id,
+            d.start,
+            d.end,
+            d.outcome,
+            signal,
+            Date.now(),
+            JSON.stringify(worker),
+          );
+        }
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+  stripContent(allowedScope?: string) {
+    this.db
+      .prepare(
+        `UPDATE jobs SET dispatch=json_remove(dispatch,'$.input','$.output')
+         WHERE dispatch IS NOT NULL AND (? IS NULL OR substr(pane,1,instr(pane,':')-1)<>?)
+         AND (json_type(dispatch,'$.input') IS NOT NULL OR json_type(dispatch,'$.output') IS NOT NULL)`,
+      )
+      .run(allowedScope ?? null, allowedScope ?? null);
   }
   record(change: Change, resolving = false) {
     let queued: number | undefined;
@@ -112,7 +174,11 @@ export class Store {
       )
       .get(randomUUID(), now + 30000, now, this.prefix.length, this.prefix) as
       Job | undefined;
-    if (job) job.pane = job.pane.slice(this.prefix.length);
+    if (job) {
+      job.pane = job.pane.slice(this.prefix.length);
+      const raw = (job as Job & { dispatch?: string }).dispatch;
+      if (raw) job.worker = JSON.parse(raw);
+    }
     return job;
   }
   finish(job: Job, terminal: boolean) {
