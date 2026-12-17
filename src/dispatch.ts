@@ -70,34 +70,60 @@ function redact(text: unknown, secrets: string[]) {
   if (typeof text !== "string" || !text.trim()) return;
   if (text.length > 262144) return;
   if (/-----BEGIN [^-]*PRIVATE KEY-----/i.test(text)) return "[redacted]";
-  let clean = text;
-  for (const secret of new Set(secrets)) {
-    if (!secret || !clean.includes(secret)) continue;
-    if (secret.length < 4) return;
-    clean = clean.replaceAll(secret, "[redacted]");
-  }
-  return Array.from(
-    clean
-      .trim()
-      .replace(
-        /(?:authorization|cookie|password|passwd|api[ _-]?key|secret|token|credential|signature)["']?\s*[:=][^\r\n]*/gi,
+  const clean = text
+    .trim()
+    .replace(
+      /(?:authorization|cookie|password|passwd|api[ _-]?key|secret|token|credential|signature)["']?\s*[:=][^\r\n]*/gi,
+      "[redacted]",
+    )
+    .replace(
+      /--(?:password|api[-_]?key|[\w-]{0,64}token|secret)\s+[^\r\n]*/gi,
+      "[redacted]",
+    )
+    .replace(
+      /(?:bearer|basic)\s+\S+|(?:sk[-_]|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA)[\w-]+|\b[\w-]{24,512}\.[\w-]{1,2048}\.[\w-]+|https?:\/\/\S+|[\w.+-]{1,128}@[\w.-]{1,256}\.[a-z]+/gi,
+      "[redacted]",
+    )
+    .replace(
+      /\b(?:ctx|run|task|msg)_[\da-f]+|orca_session_id:[\w-]+/gi,
+      "[redacted]",
+    );
+  // Match literals in one pass so short values cannot alter a secret pattern
+  // or expand the replacement markers produced for other header values.
+  const literals = [...new Set(secrets)]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  const masked = literals.length
+    ? clean.replace(
+        new RegExp(
+          literals
+            .map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+            .join("|"),
+          "g",
+        ),
         "[redacted]",
       )
-      .replace(
-        /--(?:password|api[-_]?key|[\w-]{0,64}token|secret)\s+[^\r\n]*/gi,
-        "[redacted]",
-      )
-      .replace(
-        /(?:bearer|basic)\s+\S+|(?:sk[-_]|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA)[\w-]+|\b[\w-]{24,512}\.[\w-]{1,2048}\.[\w-]+|https?:\/\/\S+|[\w.+-]{1,128}@[\w.-]{1,256}\.[a-z]+/gi,
-        "[redacted]",
-      )
-      .replace(
-        /\b(?:ctx|run|task|msg)_[\da-f]+|orca_session_id:[\w-]+/gi,
-        "[redacted]",
-      ),
+    : clean;
+  return Array.from(masked).slice(0, 4096).join("");
+}
+
+// Orca compares exact pane keys or the stable UUID leaf after a tab move.
+// Legacy assignments without a pane require an exact handle.
+function senderMatches(d: Row, m: Row) {
+  if (typeof m.from_handle !== "string" || !m.from_handle.trim()) return false;
+  const assigned = d.assigneePaneKey,
+    sender = m.sender_pane_key;
+  if (assigned == null) return m.from_handle === d.assigneeHandle;
+  if (
+    typeof assigned !== "string" ||
+    !assigned.trim() ||
+    typeof sender !== "string"
   )
-    .slice(0, 4096)
-    .join("");
+    return false;
+  const leaf =
+    /^[^:]+:([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
+  const stable = leaf.exec(assigned)?.[1];
+  return assigned === sender || (!!stable && stable === leaf.exec(sender)?.[1]);
 }
 
 export function content(
@@ -112,6 +138,7 @@ export function content(
   const input = redact(task.spec, secrets);
   const r = parse(task.result);
   if (
+    (d.status !== "completed" && d.status !== "failed") ||
     r?.provenance !== "worker_report" ||
     typeof r.messageId !== "string" ||
     !r.messageId ||
@@ -133,7 +160,7 @@ export function content(
     m.type !== "worker_done" ||
     typeof d.assigneeHandle !== "string" ||
     !d.assigneeHandle.trim() ||
-    m.from_handle !== d.assigneeHandle ||
+    !senderMatches(d, m) ||
     r.reportedBy !== m.from_handle ||
     p?.dispatchId !== d.id ||
     p?.taskId !== task.id ||

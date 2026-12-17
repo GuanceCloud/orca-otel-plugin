@@ -22,6 +22,7 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec(`
   PRAGMA busy_timeout=150;
+  PRAGMA secure_delete=ON;
   CREATE TABLE IF NOT EXISTS panes(pane TEXT PRIMARY KEY, last INTEGER, start INTEGER, touched INTEGER);
   CREATE TABLE IF NOT EXISTS jobs(pane TEXT,start INTEGER,end INTEGER,outcome TEXT,signal TEXT,
     tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0, owner TEXT, created INTEGER,
@@ -100,12 +101,14 @@ export class Store {
       throw err;
     }
   }
-  stripContent() {
+  stripContent(allowedScope?: string) {
     this.db
       .prepare(
-        "UPDATE jobs SET dispatch=json_remove(dispatch,'$.input','$.output') WHERE dispatch IS NOT NULL AND substr(pane,1,?)=?",
+        `UPDATE jobs SET dispatch=json_remove(dispatch,'$.input','$.output')
+         WHERE dispatch IS NOT NULL AND (? IS NULL OR substr(pane,1,instr(pane,':')-1)<>?)
+         AND (json_type(dispatch,'$.input') IS NOT NULL OR json_type(dispatch,'$.output') IS NOT NULL)`,
       )
-      .run(this.prefix.length, this.prefix);
+      .run(allowedScope ?? null, allowedScope ?? null);
   }
   record(change: Change, resolving = false) {
     let queued: number | undefined;

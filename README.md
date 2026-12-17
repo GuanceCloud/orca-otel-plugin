@@ -401,10 +401,14 @@ tasks and mailbox records and export their text. Otherwise leave it at
 `inbox`. Unrelated records in those responses stay in memory. No messages
 are marked as read. A unique task supplies `task.spec` as **input**.
 Only a `worker_report` result matching a unique `worker_done` by message ID,
-Run, task, dispatch, sender, outcome and body supplies **output**. A retry
+Run, task, dispatch, sender, outcome and body supplies **output**. The
+reporter must match the message handle. When the dispatch has an assigned
+pane, the sender pane must match it by key or stable UUID leaf. Without an
+assigned pane the handles must match exactly. A retry
 can replace the task result. Missing or ambiguous reports, errors alone and
 reports outside the latest 100 messages leave output absent. The collector
-allows a minute after completion for late records. It never amends an
+allows a minute after completion for late records. Failed reads defer
+collection even after that minute. It never amends an
 already queued span. The task description may differ from the actual model
 input and the formal report may differ from the final assistant response.
 
@@ -416,8 +420,12 @@ Before queuing, the plugin masks common secrets, URLs, email addresses and
 orchestration IDs, limits each field to 4,096 Unicode code points and omits
 source strings over 262,144 UTF-16 units. Previews show up to 160 code points.
 Masking cannot recognize every secret. Keep text off for sensitive Runs.
-Only the trace queue can hold text. Returning to metadata mode and restarting
-strips pending text for that destination and Run. In-flight uploads can finish.
+Header values must be strings. Invalid headers pause collection.
+Only the trace queue can hold text. At startup and on detected configuration
+changes the plugin strips queued text outside the authorized Run and queue,
+including leased jobs. Disabling capture or removing Worker settings strips
+all pending Worker text. The plugin attempts to abort affected uploads, but
+cannot recall bytes already sent or detect changes reverted between checks.
 
 ### Correlation and recovery
 
@@ -434,8 +442,11 @@ after a bounded wait.
 
 Status events wake discovery. While active, the plugin also reconciles about
 15 seconds after each pass, with at least 3 seconds between passes. Each
-pass reads up to two pages of ten via `worker-list`, resumes at the cursor
-and verifies terminal rows with `worker-show`. Calls run sequentially with
+pass refreshes the first ten `worker-list` entries and advances one history
+page of ten. Expired cursors restart history on the next pass. Up to ten
+additional pending dispatches rotate through `worker-show` checks per pass.
+The in-memory list holds up to 1,024 entries. History recovers overflow
+and rebuilds the list after a restart. Calls run sequentially with
 a four-second timeout and a 4 MiB output limit each. Inaccessible, stale or
 inconsistent records may be missed. Identifiers for queued dispatches and
 their trace and span IDs persist in `activity.sqlite` until purge, scoped by

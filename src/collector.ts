@@ -60,8 +60,11 @@ export function collector(
   current: () => Config | undefined,
   report: (message: string, level?: "INFO") => void,
   flush: () => void,
+  lookup = query,
 ) {
   let cursor: string | undefined, pending: Promise<void> | undefined;
+  // Only identifiers survive a scan. Overflow is rediscovered by history.
+  const revisit = new Map<string, Row>();
   const waiting = new Set<string>();
   let due = 0,
     closed = false,
@@ -70,20 +73,19 @@ export function collector(
     const active = () => !closed && !signal.aborted && current();
     const read = (...args: string[]) => {
       if (!active()) throw Error();
-      return query(w, signal, args);
+      return lookup(w, signal, args);
     };
     const run = ["--run", w.runId];
     let tasks: Row[] = [],
       messages: Row[] = [],
-      loaded = false;
-    // Limit the work per pass. Resume at the next page and wrap after the tail.
-    for (let page = 0; page < 2; page++) {
+      records: "unread" | "ready" | "failed" = "unread";
+    async function page(after?: string) {
       const result = await read(
         "worker-list",
         ...run,
         "--limit",
         "10",
-        ...(cursor ? ["--cursor", cursor] : []),
+        ...(after ? ["--cursor", after] : []),
       );
       const rows = result.workers;
       if (
@@ -99,90 +101,131 @@ export function collector(
         result.page.hasMore &&
         (typeof next !== "string" ||
           !/^[^-\s\0][^\0\r\n]{0,1023}$/.test(next) ||
-          next === cursor)
+          next === after)
       )
         throw Error();
       report("Worker discovery: local scope verified", "INFO");
+      return { rows, next };
+    }
+    const head = await page();
+    const candidates = new Map<string, Row>();
+    function add(rows: Row[]) {
       for (const row of rows) {
-        if (!active()) return;
         if (
           row?.runId !== w.runId ||
           !validDispatch(row.dispatchId) ||
-          !terminal(row.dispatchStatus) ||
-          store.dispatched(key(row.dispatchId))
+          typeof row.taskId !== "string" ||
+          !/^task_[a-f0-9]{12}$/.test(row.taskId) ||
+          candidates.has(row.dispatchId)
         )
           continue;
-        try {
-          const show = await read("worker-show", "--dispatch", row.dispatchId);
-          const d = normalize(show, row, w);
-          if (!d) {
-            report("Worker skipped: inconsistent dispatch");
-            continue;
-          }
-          const c = active();
-          if (!c) return;
-          const creator = show.dispatch.creatorDispatchId;
-          const recent = Date.now() - d.end < 60000;
-          if (
-            !d.worker.parentSpanId &&
-            validDispatch(creator) &&
-            creator !== row.dispatchId
-          ) {
-            const parent = store.dispatched(key(creator));
-            if (parent) {
-              d.worker.traceId = parent.traceId;
-              d.worker.parentSpanId = parent.spanId;
-            } else if (
-              recent ||
-              (!waiting.has(d.pane) && waiting.size < 1024)
-            ) {
-              if (waiting.size < 1024) waiting.add(d.pane);
-              continue;
-            } else report("Worker root: creator unavailable");
-          }
-          if (c.captureContent === "worker") {
-            if (!loaded) {
-              loaded = true;
-              try {
-                const snapshot = await read("task-list", ...run);
-                if (
-                  snapshot.runId !== w.runId ||
-                  !Array.isArray(snapshot.tasks)
-                )
-                  throw Error();
-                tasks = snapshot.tasks;
-                const inbox = await read("inbox", ...run, "--limit", "100");
-                if (!Array.isArray(inbox.messages)) throw Error();
-                messages = inbox.messages;
-              } catch {
-                report("Worker content: local records unavailable");
-              }
-            }
-            const fields = content(
-              show.dispatch,
-              tasks,
-              messages,
-              Object.values(c.headers ?? {}).flatMap((v) => [
-                v,
-                v.split(" ").at(-1)!,
-              ]),
-            );
-            if (!fields.output) {
-              if (recent) continue;
-              report("Worker content: missing or unverified report");
-            }
-            Object.assign(d.worker, fields);
-          }
-          if (!active()) return;
-          waiting.delete(d.pane);
-          store.enqueue(d);
-          flush();
-        } catch {
-          report("Worker skipped: local lookup or storage failed");
-        }
+        candidates.set(row.dispatchId, {
+          runId: w.runId,
+          taskId: row.taskId,
+          dispatchId: row.dispatchId,
+          dispatchStatus: row.dispatchStatus,
+        });
       }
-      cursor = next;
-      if (!cursor) return;
+    }
+    add(head.rows);
+    // Refresh the head independently of the older inventory snapshot.
+    const after = cursor ?? head.next;
+    cursor = undefined;
+    if (after) {
+      try {
+        const history = await page(after);
+        add(history.rows);
+        cursor = history.next;
+      } catch {
+        report("Worker history unavailable: restarting pagination");
+      }
+    }
+    // Rotate even on failure. Never use a cached terminal status as proof.
+    for (const [id, row] of Array.from(revisit).slice(0, 10)) {
+      revisit.delete(id);
+      if (!candidates.has(id)) candidates.set(id, row);
+    }
+    for (const [id, row] of candidates) {
+      if (!active()) return;
+      revisit.delete(id);
+      if (store.dispatched(key(id))) continue;
+      try {
+        if (row.dispatchStatus !== undefined && !terminal(row.dispatchStatus))
+          continue;
+        const show = await read("worker-show", "--dispatch", id);
+        const status = show.dispatch?.status;
+        if (!terminal(status)) continue;
+        row.dispatchStatus ??= status;
+        const d = normalize(show, row, w);
+        if (!d) {
+          report("Worker skipped: inconsistent dispatch");
+          continue;
+        }
+        const c = active();
+        if (!c) return;
+        const creator = show.dispatch.creatorDispatchId;
+        const recent = Date.now() - d.end < 60000;
+        if (
+          !d.worker.parentSpanId &&
+          validDispatch(creator) &&
+          creator !== row.dispatchId
+        ) {
+          const parent = store.dispatched(key(creator));
+          if (parent) {
+            d.worker.traceId = parent.traceId;
+            d.worker.parentSpanId = parent.spanId;
+          } else if (recent || (!waiting.has(d.pane) && waiting.size < 1024)) {
+            if (waiting.size < 1024) waiting.add(d.pane);
+            continue;
+          } else report("Worker root: creator unavailable");
+        }
+        if (c.captureContent === "worker") {
+          if (records === "unread") {
+            try {
+              const snapshot = await read("task-list", ...run);
+              if (snapshot.runId !== w.runId || !Array.isArray(snapshot.tasks))
+                throw Error();
+              tasks = snapshot.tasks;
+              const inbox = await read("inbox", ...run, "--limit", "100");
+              if (!Array.isArray(inbox.messages)) throw Error();
+              messages = inbox.messages;
+              records = "ready";
+            } catch {
+              records = "failed";
+              report("Worker content: local records unavailable");
+            }
+          }
+          if (records === "failed") continue;
+          const fields = content(
+            show.dispatch,
+            tasks,
+            messages,
+            Object.values(c.headers ?? {}).flatMap((v) => [
+              v,
+              v.trim(),
+              v.trim().split(/\s+/).at(-1)!,
+            ]),
+          );
+          if (!fields.output) {
+            if (recent) continue;
+            report("Worker content: missing or unverified report");
+          }
+          Object.assign(d.worker, fields);
+        }
+        if (!active()) return;
+        waiting.delete(d.pane);
+        store.enqueue(d);
+        flush();
+      } catch {
+        report("Worker skipped: local lookup or storage failed");
+      } finally {
+        if (active() && revisit.size < 1024 && !store.dispatched(key(id)))
+          revisit.set(id, {
+            runId: w.runId,
+            dispatchId: id,
+            taskId: row.taskId,
+          });
+      }
     }
   }
   function wake(event = false) {
@@ -191,13 +234,13 @@ export function collector(
       controller?.abort();
       cursor = undefined;
       waiting.clear();
+      revisit.clear();
       return;
     }
     if (pending || Date.now() < due - (event ? 12000 : 0)) return;
     controller = new AbortController();
     pending = scan(controller.signal)
       .catch(() => {
-        cursor = undefined;
         if (!closed)
           report(
             "Worker discovery unavailable: check local CLI, access and scope",
@@ -207,6 +250,7 @@ export function collector(
         pending = undefined;
         due = Date.now() + 15000;
       });
+    return pending;
   }
   return {
     wake,

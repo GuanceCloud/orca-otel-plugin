@@ -43,6 +43,16 @@ export function readConfig(): Config | undefined {
   try {
     const c = JSON.parse(readFileSync(join(root(), "gtrace.json"), "utf8"));
     if (c.enabled !== true) return;
+    if (c.headers !== undefined) {
+      if (
+        !c.headers ||
+        typeof c.headers !== "object" ||
+        Array.isArray(c.headers) ||
+        Object.values(c.headers).some((v) => typeof v !== "string")
+      )
+        return;
+      new Headers(c.headers);
+    }
     url(c, "traces");
     url(c, "metrics");
     return c;

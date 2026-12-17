@@ -153,18 +153,24 @@ export function encode(
   return { traces, metrics };
 }
 export type Signal = "traces" | "metrics";
-export async function send(signal: Signal, body: Buffer, c: Config) {
+export async function send(
+  signal: Signal,
+  body: Buffer,
+  c: Config,
+  cancel?: AbortSignal,
+) {
   try {
     const headers = new Headers(c.headers);
     headers.set("content-type", "application/x-protobuf");
+    const timeout = AbortSignal.timeout(
+      Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
+    );
     const res = await fetch(url(c, signal), {
       method: "POST",
       redirect: "error",
       headers,
       body: new Uint8Array(body),
-      signal: AbortSignal.timeout(
-        Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
-      ),
+      signal: cancel ? AbortSignal.any([timeout, cancel]) : timeout,
     });
     const status = res.status;
     if (!res.ok) {
