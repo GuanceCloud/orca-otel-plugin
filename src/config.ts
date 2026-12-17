@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 export const root = () => join(homedir(), ".config", "orca-otel-plugin");
 export type Config = {
   enabled: boolean;
+  workers?: import("./dispatch.ts").Workers;
+  captureContent?: string;
   queueId?: string;
   endpoint: string;
   tracePath?: string;

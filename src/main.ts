@@ -1,3 +1,5 @@
+import { collector } from "./collector.ts";
+import { validWorkers } from "./dispatch.ts";
 import { resolver } from "./source.ts";
 import type { OrcaWorkerApi } from "orca/worker";
 import { join } from "node:path";
@@ -9,13 +11,16 @@ import { Store, maxRetries } from "./store.ts";
 
 // Do not send retained jobs through a freshly provisioned configuration.
 function queueScope(c: Config) {
-  return hash(
+  const base = hash(
     "queue",
     c.queueId ?? "manual",
     url(c, "traces").href,
     url(c, "metrics").href,
     Object.entries(c.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   );
+  return c.workers === undefined
+    ? base
+    : hash("worker", base, c.workers?.runId);
 }
 let stop: (() => Promise<void>) | undefined;
 export default function activate(orca: OrcaWorkerApi) {
@@ -24,11 +29,16 @@ export default function activate(orca: OrcaWorkerApi) {
   const resolve = resolver(orca);
   if (!initial)
     return log.report("Startup: configuration unavailable or disabled");
+  if (initial.workers !== undefined && !validWorkers(initial.workers))
+    return log.report("Startup: invalid local worker settings");
+  const policy = (c: Config) =>
+    JSON.stringify([c.workers, c.workers && c.captureContent]);
+  const initialPolicy = policy(initial);
   const scope = queueScope(initial);
   let paused = false;
   function current() {
     const c = readConfig();
-    if (!c || queueScope(c) !== scope) {
+    if (!c || queueScope(c) !== scope || policy(c) !== initialPolicy) {
       paused = true;
       log.report(
         c
@@ -44,6 +54,8 @@ export default function activate(orca: OrcaWorkerApi) {
   let store: Store;
   try {
     store = new Store(join(root(), "activity.sqlite"), scope);
+    if (initial.workers && initial.captureContent !== "worker")
+      store.stripContent();
   } catch {
     return log.report("Startup: storage unavailable", "ERROR");
   }
@@ -87,8 +99,12 @@ export default function activate(orca: OrcaWorkerApi) {
         pending = undefined;
       });
   }
+  const workers =
+    initial.workers &&
+    collector(initial.workers, store, current, log.report, flush);
   const sub = orca.events.on("agent.status.changed", (event) => {
     try {
+      if (workers) return workers.wake(true);
       if (closed || !current()) return;
       const e = sanitize(event);
       if (!e) return;
@@ -110,13 +126,18 @@ export default function activate(orca: OrcaWorkerApi) {
       log.report("Event processing or storage failed", "ERROR");
     }
   });
-  const timer = setInterval(flush, 2000);
+  const timer = setInterval(() => {
+    workers?.wake();
+    flush();
+  }, 2000);
+  workers?.wake();
   timer.unref();
   flush();
   stop = async () => {
     closed = true;
     sub.dispose();
     clearInterval(timer);
+    await workers?.stop();
     await pending;
     log.summary(Infinity);
     store.db.close();

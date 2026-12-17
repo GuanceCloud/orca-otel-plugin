@@ -240,6 +240,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     ...config(),
     enabled: false,
     custom: 9,
+    workers: { runId: "run_aaaaaaaaaaaa", cli: "/opt/bin/orca-ide" },
     tracePath: "v1/traces",
     captureContent: "none",
   };
