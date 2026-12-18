@@ -2,7 +2,7 @@ import { cliInvocation, resolveCLI } from "./cli.mjs";
 import { spawnSync } from "node:child_process";
 import { isatty } from "node:tty";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -79,9 +79,16 @@ function review(data, { source, contentHash, version }) {
     grants.capabilities.length !== 1 ||
     grants.capabilities[0]?.kind !== "agent:read" ||
     !Array.isArray(grants.contributions) ||
-    grants.contributions.length !== 1 ||
-    grants.contributions[0]?.kind !== "events" ||
-    grants.contributions[0].name !== "agent.status.changed" ||
+    grants.contributions.length !== 3 ||
+    ![
+      ["events", "agent.status.changed"],
+      ["hooks", "agent.launch.before"],
+      ["hooks", "agent.prompt.before"],
+    ].every(([kind, name]) =>
+      grants.contributions.some(
+        (item) => item?.kind === kind && item.name === name,
+      ),
+    ) ||
     grants.replacements != null ||
     typeof fingerprint !== "string" ||
     !/^ap1-[0-9a-f]{32}$/.test(fingerprint) ||
@@ -92,7 +99,15 @@ function review(data, { source, contentHash, version }) {
   console.error(`Review access for ${displayName} ${version}`);
   console.error("Source: " + JSON.stringify(source));
   console.error("Access: trusted-worker runs with your OS account privileges.");
-  console.error("agent:read receives agent.status.changed events.");
+  console.error(
+    "agent:read receives agent.status.changed events and allows workspace agent snapshots.",
+  );
+  console.error(
+    "agent.launch.before and agent.prompt.before can intercept terminal launches and prompts.",
+  );
+  console.error(
+    "Orca supplies commands, environment variables and prompts. This plugin ignores their contents and lets requests continue.",
+  );
   console.error("Fingerprint: " + fingerprint);
   return fingerprint;
 }
@@ -300,22 +315,6 @@ function install() {
       renameSync(tmp, file);
     } finally {
       rmSync(tmp, { force: true });
-    }
-    // Keep an optional fallback for nonstandard Unix installations. The
-    // worker independently checks trust and executable identity on every use.
-    if (process.platform !== "win32") {
-      const hint = join(root, "launcher-path");
-      const path = realpathSync(cli);
-      const name = process.platform === "darwin" ? "orca" : "orca-ide";
-      if (basename(path) === name && !(statSync(path).mode & 0o022)) {
-        const temporary = join(root, randomUUID());
-        try {
-          writeFileSync(temporary, path, { flag: "wx", mode: 0o600 });
-          renameSync(temporary, hint);
-        } finally {
-          rmSync(temporary, { force: true });
-        }
-      } else rmSync(hint, { force: true });
     }
     host("restart", key);
   }

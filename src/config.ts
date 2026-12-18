@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 export const root = () => join(homedir(), ".config", "orca-otel-plugin");
 export type Config = {
   enabled: boolean;
-  workers?: import("./dispatch.ts").Workers;
+  workers?: unknown;
   captureContent?: string;
   queueId?: string;
   endpoint: string;
@@ -85,7 +85,7 @@ export function resource(c: Pick<Config, "resourceAttributes"> = {}) {
     "service.name": "gtrace-orca",
     "telemetry.sdk.language": "nodejs",
     "telemetry.sdk.name": "gtrace",
-    "telemetry.sdk.version": "0.1.2",
+    "telemetry.sdk.version": "0.1.3-rc.1",
     agent_runtime: "orca",
     agent_name: "orca",
     ...tags,

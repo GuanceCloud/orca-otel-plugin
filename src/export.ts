@@ -1,6 +1,7 @@
+import { executor, observation } from "./source.ts";
+import { inputKind } from "./hooks.ts";
 import { receipt } from "./response.ts";
-import { validWorkers } from "./dispatch.ts";
-import { hash, activityId, type Interval } from "./activity.ts";
+import { activityId, type Interval } from "./activity.ts";
 import { resource, url, type Config } from "./config.ts";
 
 // OTLP protobuf subset: length-delimited messages, enums, fixed64 timestamps and doubles.
@@ -68,41 +69,15 @@ export function encodeTrace(
   );
 }
 
-function workerFields(
-  worker: import("./dispatch.ts").Dispatch["worker"],
-  c: Config,
-) {
-  const fields = { ...worker.fields };
-  if (
-    c.captureContent === "worker" &&
-    c.workers?.runId &&
-    validWorkers(c.workers) &&
-    fields["orca.run.id"] === hash("orca.run.v1", c.workers.runId)
-  )
-    for (const k of ["input", "output"] as const) {
-      const value = worker[k];
-      if (!value) continue;
-      fields[k] = value;
-      fields["gtrace.observation." + k] = value;
-      fields[k + "_preview"] = Array.from(value).slice(0, 160).join("");
-      fields[k + "_length"] = String(Array.from(value).length);
-      fields["orca." + k + ".source"] =
-        k === "input" ? "task.spec" : "worker_report";
-      fields["gen_ai." + k + ".messages"] = JSON.stringify([
-        {
-          role: k === "input" ? "user" : "assistant",
-          parts: [{ type: "text", content: value }],
-        },
-      ]);
-    }
-  if (fields.output) fields["gen_ai.output.type"] = "text";
-  return fields;
-}
 export function encode(
-  activity: Interval & { worker?: import("./dispatch.ts").Dispatch["worker"] },
+  activity: Interval & {
+    executor?: string;
+    task?: string;
+    inputKind?: string;
+    launched?: number;
+  },
   c: Config,
 ) {
-  const worker = activity.worker;
   const { start, end, outcome } = activity;
   const id = activityId(activity);
   const ok = outcome === "success";
@@ -112,9 +87,14 @@ export function encode(
     end: BigInt(end) * 1000000n,
     fields: {
       "gen_ai.operation.name": "invoke_agent",
-      ...(worker
-        ? workerFields(worker, c)
-        : { "orca.activity.id": id, "orca.scope": "pane_activity" }),
+      "orca.activity.id": id,
+      "orca.scope": "pane_activity",
+      "orca.executor": executor(activity.executor),
+      "orca.task.observation": observation(activity.task),
+      ...(inputKind(activity.inputKind)
+        ? { "orca.input.kind": inputKind(activity.inputKind)! }
+        : {}),
+      ...(activity.launched === 1 ? { "orca.launch.observed": "true" } : {}),
       "orca.outcome": outcome,
       status: ok ? "ok" : "error",
       final_status,
@@ -124,9 +104,8 @@ export function encode(
   const traces = encodeTrace(
     {
       ...span,
-      traceId: worker?.traceId ?? id.slice(0, 32),
-      spanId: worker?.spanId ?? id.slice(32, 48),
-      parentSpanId: worker?.parentSpanId,
+      traceId: id.slice(0, 32),
+      spanId: id.slice(32, 48),
       statusCode: ok ? 1 : 2,
     },
     c,
@@ -137,7 +116,7 @@ export function encode(
   const point = field(
     1,
     ...attrs(9, {
-      "orca.scope": worker ? "worker_dispatch" : "pane_activity",
+      "orca.scope": "pane_activity",
       final_status: span.fields.final_status,
       status: span.fields.status === "ok" ? "completed" : "error",
     }),
@@ -159,24 +138,18 @@ export function encode(
   return { traces, metrics };
 }
 export type Signal = "traces" | "metrics";
-export async function send(
-  signal: Signal,
-  body: Buffer,
-  c: Config,
-  cancel?: AbortSignal,
-) {
+export async function send(signal: Signal, body: Buffer, c: Config) {
   try {
     const headers = new Headers(c.headers);
     headers.set("content-type", "application/x-protobuf");
-    const timeout = AbortSignal.timeout(
-      Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
-    );
     const res = await fetch(url(c, signal), {
       method: "POST",
       redirect: "error",
       headers,
       body: new Uint8Array(body),
-      signal: cancel ? AbortSignal.any([timeout, cancel]) : timeout,
+      signal: AbortSignal.timeout(
+        Math.min(5000, Math.max(100, Math.floor(c.timeoutMs ?? 2500))),
+      ),
     });
     const status = res.status;
     if (!res.ok) {

@@ -397,7 +397,10 @@ test("concurrent identical failures retain individual sources across restart", a
   await cycle(0);
   assert.deepEqual(
     calls,
-    terminals.map(() => ["agents.list", { workspaceId: "PRIVATE-workspace" }]),
+    [...terminals, ...terminals].map(() => [
+      "agents.list",
+      { workspaceId: "PRIVATE-workspace" },
+    ]),
   );
   assert.deepEqual(requests, [2, 4]);
   assert(
@@ -407,7 +410,7 @@ test("concurrent identical failures retain individual sources across restart", a
   );
   assert(
     logs.includes(
-      "[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.2",
+      "[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3-rc.1",
     ),
   );
   for (const [i, id] of terminals.entries()) {

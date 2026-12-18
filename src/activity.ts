@@ -21,7 +21,7 @@ export function sanitize(event: Event) {
   if (
     typeof paneKey !== "string" ||
     !paneKey.trim() ||
-    paneKey.length > 1024 ||
+    paneKey.length > 2048 ||
     !Number.isSafeInteger(receivedAt) ||
     receivedAt <= 0 ||
     receivedAt > Number(2n ** 64n / 1000000n)

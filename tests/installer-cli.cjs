@@ -5,7 +5,7 @@ const [, operation, path, flag, value] = args;
 const { HOME, SCENARIO } = process.env;
 const pluginKey = "local.guance-gtrace";
 const contentHash = "a".repeat(64);
-const version = "0.1.2";
+const version = "0.1.3-rc.1";
 const fingerprint = "ap1-" + "b".repeat(32);
 appendFileSync(HOME + "/calls", JSON.stringify(args) + "\n");
 
@@ -25,7 +25,11 @@ if (
     grants: {
       execution: "trusted-worker",
       capabilities: [{ kind: "agent:read" }],
-      contributions: [{ kind: "events", name: "agent.status.changed" }],
+      contributions: [
+        { kind: "hooks", name: "agent.prompt.before" },
+        { kind: "events", name: "agent.status.changed" },
+        { kind: "hooks", name: "agent.launch.before" },
+      ],
     },
     contentIdentity: contentHash,
     approvalFingerprint,
@@ -48,6 +52,11 @@ if (
   }
   if (SCENARIO === "source") data.source.path += "-other";
   if (SCENARIO === "digest") data.contentIdentity = "d".repeat(64);
+  if (SCENARIO === "extra-hook")
+    data.grants.contributions.push({ kind: "hooks", name: "terminal.send" });
+  if (SCENARIO === "missing-hook") data.grants.contributions.pop();
+  if (SCENARIO === "duplicate-hook")
+    data.grants.contributions[0] = data.grants.contributions[2];
   if (SCENARIO === "access") data.grants.capabilities.push({ kind: "other" });
   let code = stale ? "approval_stale" : "approval_required";
   if (SCENARIO === "error") code = "plugin_install_failed";
