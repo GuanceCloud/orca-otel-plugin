@@ -115,9 +115,13 @@ function parseMeta(
     }
     if (
       typeof record.settlementSource !== "string" ||
-      !["worker_done", "worker_stop", "worker_abandon", "escalation"].includes(
-        record.settlementSource,
-      )
+      ![
+        "worker_done",
+        "worker_stop",
+        "worker_abandon",
+        "escalation",
+        "termination",
+      ].includes(record.settlementSource)
     )
       throw Error("Invalid settlement source");
     return record as JobMeta;

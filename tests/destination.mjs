@@ -63,7 +63,7 @@ test("retained configuration isolates endpoint and X-Token changes and resumes o
   writeFileSync(
     cli,
     `#!/bin/sh
-echo '{"ok":true,"result":{"plugins":[],"pluginKey":"local.guance-gtrace","version":"0.1.3-rc.1","plugin":{"status":"idle"},"contentHash":"${"a".repeat(64)}"}}'
+echo '{"ok":true,"result":{"plugins":[],"pluginKey":"local.guance-gtrace","version":"0.1.3-rc.2","plugin":{"status":"idle"},"contentHash":"${"a".repeat(64)}"}}'
 `,
     { mode: 0o700 },
   );

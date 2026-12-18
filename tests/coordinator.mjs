@@ -566,19 +566,19 @@ test("explicit terminations, worker-show reconciliation, receipt piping, and esc
             runId: "run_x",
             taskId: "task_4",
             status: "failed",
+            completedAt: 1500,
+          },
+          task: {
+            result: JSON.stringify({
+              provenance: "worker_report",
+              outcome: "failed",
+            }),
           },
         },
       },
     },
   });
-  await s.runCli([
-    "worker-settle",
-    "--dispatch",
-    "ctx_d",
-    "--from-show",
-    "--at",
-    "1500",
-  ]);
+  await s.runCli(["worker-settle", "--dispatch", "ctx_d", "--from-show"]);
 
   await s.runCli(["op-end", "--at", "1600", "--json"]);
   assert.equal(s.received.length, 10);
@@ -727,4 +727,351 @@ test("disabled configuration passes through without requiring op-start or touchi
   assert.equal(op.telemetry, "disabled");
   assert(!existsSync(s.dbPath));
   assert.equal(s.received.length, 0);
+});
+
+test("real Orca 1.4.299 worker-show --full shapes, completedAt accuracy, replay dedup, and non-worker_done classification", async (t) => {
+  const s = await setupSandbox(t);
+  // Make stub return concise shape without --full, and full shape with --full.
+  writeFileSync(
+    s.orca.stub,
+    `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(join(s.dir, "orca-stub-calls.jsonl"))}, JSON.stringify(args) + "\\n");
+const state = JSON.parse(readFileSync(${JSON.stringify(join(s.dir, "orca-stub-state.json"))}, "utf8"));
+const sub = args[1];
+const full = args.includes("--full");
+const next = state[sub];
+if (sub === "worker-show" && next) {
+  console.log(JSON.stringify(full ? next.full : next.concise));
+  process.exit(0);
+}
+console.log(JSON.stringify(next.body));
+process.exit(next.exit ?? 0);
+`,
+    { mode: 0o700 },
+  );
+
+  const completedIso = "2026-12-18T12:30:05.500Z";
+  const completedMs = Date.parse(completedIso);
+  const startMs = completedMs - 4500;
+
+  await s.runCli(["op-start", "--at", String(startMs - 100), "--json"]);
+  s.orca.setResponses({
+    "worker-start": {
+      body: {
+        ok: true,
+        result: {
+          runId: "run_14299",
+          taskId: "task_14299",
+          dispatchId: "ctx_14299",
+        },
+      },
+    },
+    "worker-show": {
+      concise: {
+        ok: true,
+        result: {
+          dispatchId: "ctx_14299",
+          taskId: "task_14299",
+          runId: "run_14299",
+          state: "succeeded",
+        },
+      },
+      full: {
+        ok: true,
+        result: {
+          dispatchId: "ctx_14299",
+          taskId: "task_14299",
+          runId: "run_14299",
+          state: "succeeded",
+          dispatch: {
+            id: "ctx_14299",
+            taskId: "task_14299",
+            runId: "run_14299",
+            status: "completed",
+            completedAt: completedIso,
+          },
+        },
+      },
+    },
+  });
+
+  await s.runCli([
+    "worker-start",
+    "--dispatched-at",
+    String(startMs),
+    "--item",
+    "42",
+    "--spec",
+    "PRIVATE",
+    "--worktree",
+    "current",
+    "--agent",
+    "codex",
+  ]);
+
+  // Unbound dispatch must reject before querying Orca worker-show.
+  const callsBefore = s.orca.calls().length;
+  await assert.rejects(
+    s.runCli(["worker-settle", "--dispatch", "ctx_UNBOUND", "--from-show"]),
+    (err) => /unknown_dispatch/.test(err.stderr),
+  );
+  assert.equal(s.orca.calls().length, callsBefore);
+
+  // Conflicting --at against authoritative completedAt must reject.
+  await assert.rejects(
+    s.runCli([
+      "worker-settle",
+      "--dispatch",
+      "ctx_14299",
+      "--from-show",
+      "--at",
+      String(completedMs + 999),
+    ]),
+    (err) => /conflicts with authoritative completedAt/.test(err.stderr),
+  );
+
+  // Settle using authoritative --full completedAt (NOT Date.now()).
+  const settled = JSON.parse(
+    (
+      await s.runCli([
+        "worker-settle",
+        "--dispatch",
+        "ctx_14299",
+        "--from-show",
+        "--json",
+      ])
+    ).stdout,
+  );
+  assert.equal(settled.ok, true);
+  assert.equal(settled.idempotent, false);
+  assert.equal(settled.durationMs, 4500);
+  const showCall = s.orca.calls().at(-1);
+  assert(showCall.includes("--full"));
+  assert(showCall.includes("--json"));
+
+  // Replay with same --from-show must be idempotent and emit no duplicate OTLP.
+  const replayed = JSON.parse(
+    (
+      await s.runCli([
+        "worker-settle",
+        "--dispatch",
+        "ctx_14299",
+        "--from-show",
+        "--json",
+      ])
+    ).stdout,
+  );
+  assert.equal(replayed.idempotent, true);
+  assert.equal(s.received.length, 2);
+  const span = decodeTrace(s.received[0].body)[0].scopeSpans[0].spans[0];
+  assert.equal(
+    String(span.endTimeUnixNano),
+    String(BigInt(completedMs) * 1000000n),
+  );
+  assert.equal(attrs(span.attributes)["orca.settlement.source"], "worker_done");
+
+  // Stopped / unknown / missing completedAt cases must never be disguised as worker_done.
+  for (const [label, fullPayload] of [
+    [
+      "missing_completedAt",
+      {
+        ok: true,
+        result: {
+          dispatch: {
+            id: "ctx_bad",
+            taskId: "task_bad",
+            runId: "run_14299",
+            status: "completed",
+          },
+        },
+      },
+    ],
+    [
+      "unknown_state",
+      {
+        ok: true,
+        result: {
+          state: "unknown",
+          dispatch: {
+            id: "ctx_bad",
+            taskId: "task_bad",
+            runId: "run_14299",
+            status: "completed",
+            completedAt: completedIso,
+          },
+        },
+      },
+    ],
+  ]) {
+    s.orca.setResponses({
+      "worker-start": {
+        body: {
+          ok: true,
+          result: {
+            runId: "run_14299",
+            taskId: "task_bad",
+            dispatchId: "ctx_bad_" + label,
+          },
+        },
+      },
+      "worker-show": {
+        full: {
+          ...fullPayload,
+          result: {
+            ...fullPayload.result,
+            dispatch: {
+              ...fullPayload.result.dispatch,
+              id: "ctx_bad_" + label,
+            },
+          },
+        },
+      },
+    });
+    await s.runCli([
+      "worker-start",
+      "--dispatched-at",
+      String(startMs),
+      "--spec",
+      "x",
+      "--agent",
+      "codex",
+    ]);
+    await assert.rejects(
+      s.runCli([
+        "worker-settle",
+        "--dispatch",
+        "ctx_bad_" + label,
+        "--from-show",
+      ]),
+    );
+    // Clean up via worker-stop/settle so op-end can close later.
+    await s.runCli([
+      "worker-settle",
+      "--run",
+      "run_14299",
+      "--task",
+      "task_bad",
+      "--dispatch",
+      "ctx_bad_" + label,
+      "--outcome",
+      "stopped",
+      "--at",
+      String(completedMs),
+    ]);
+  }
+
+  // Cancelled+stopped via --from-show must record worker_stop, never worker_done.
+  s.orca.setResponses({
+    "worker-start": {
+      body: {
+        ok: true,
+        result: {
+          runId: "run_14299",
+          taskId: "task_stop",
+          dispatchId: "ctx_stop",
+        },
+      },
+    },
+    "worker-show": {
+      full: {
+        ok: true,
+        result: {
+          state: "stopped",
+          dispatch: {
+            id: "ctx_stop",
+            taskId: "task_stop",
+            runId: "run_14299",
+            status: "cancelled",
+            completedAt: completedIso,
+          },
+        },
+      },
+    },
+  });
+  await s.runCli([
+    "worker-start",
+    "--dispatched-at",
+    String(startMs),
+    "--spec",
+    "x",
+    "--agent",
+    "codex",
+  ]);
+  await assert.rejects(
+    s.runCli([
+      "worker-settle",
+      "--dispatch",
+      "ctx_stop",
+      "--from-show",
+      "--source",
+      "worker_done",
+      "--outcome",
+      "cancelled",
+    ]),
+  );
+  await s.runCli([
+    "worker-settle",
+    "--dispatch",
+    "ctx_stop",
+    "--from-show",
+    "--json",
+  ]);
+  const stopSpan = decodeTrace(s.received.at(-2).body)[0].scopeSpans[0]
+    .spans[0];
+  assert.equal(
+    attrs(stopSpan.attributes)["orca.settlement.source"],
+    "worker_stop",
+  );
+  assert.equal(attrs(stopSpan.attributes)["error.type"], "orca.stopped");
+
+  await s.runCli(["op-end", "--at", String(completedMs + 100), "--json"]);
+  // Verify no global scans were ever invoked.
+  assert(
+    !s.orca
+      .calls()
+      .some((c) => ["worker-list", "task-list", "inbox"].includes(c[1])),
+  );
+});
+
+test("worker-start forwards --item, never re-dispatches, and stays fail-open on telemetry failure", async (t) => {
+  const s = await setupSandbox(t);
+  s.orca.setResponses({
+    "worker-start": {
+      body: {
+        ok: true,
+        result: {
+          runId: "run_item",
+          taskId: "task_item",
+          dispatchId: "ctx_item",
+        },
+      },
+    },
+  });
+  await s.runCli(["op-start", "--at", "1000"]);
+  // Corrupt SQLite file after op-start so preflight/bind fail, while worker-start must still succeed once.
+  writeFileSync(s.dbPath, "not-a-sqlite-db");
+  const ws = await s.runCli([
+    "worker-start",
+    "--item",
+    "42",
+    "--spec",
+    "PRIVATE",
+    "--agent",
+    "codex",
+  ]);
+  assert.equal(JSON.parse(ws.stdout).result.dispatchId, "ctx_item");
+  assert.equal(s.orca.calls().length, 1);
+  assert.deepEqual(s.orca.calls()[0], [
+    "orchestration",
+    "worker-start",
+    "--item",
+    "42",
+    "--spec",
+    "PRIVATE",
+    "--agent",
+    "codex",
+    "--json",
+  ]);
 });

@@ -9,14 +9,14 @@ Use Node.js 24 and the matching Orca IDE CLI on your local machine.
 
 ### Try the native API candidate
 
-This checkout builds `v0.1.3-rc.1` locally. The `latest` examples below install
+This checkout builds `v0.1.3-rc.2` locally. The `latest` examples below install
 the public release. To try the candidate with existing settings, use the
 [local build](#development) or extract its installer bundle and run these
 commands from the directory containing `SHA256SUMS`.
 
 ```bash
 sha256sum -c SHA256SUMS
-bash install-release.sh ./orca-otel-plugin-v0.1.3-rc.1.tar.gz --no-config
+bash install-release.sh ./orca-otel-plugin-v0.1.3-rc.2.tar.gz --no-config
 ```
 
 On macOS, use `shasum -a 256 -c SHA256SUMS`. On Windows, use the local
@@ -273,7 +273,10 @@ bash install-release.sh latest --tag env=prod --tag agent_name=orca
 
 Orca manages the installed copy and registry. The installer refuses ambiguous
 or development entries. Uninstalling with or without `--purge` removes staged `source-<hash>` directories
-and the installed `bin/` coordinator entrypoint under `~/.config/orca-otel-plugin/`, even if the plugin is already absent.
+and only the installer-managed files (`orca-otel`, `orca-otel.cmd`, `orca-otel.mjs`,
+`cli.mjs`, `.orca-otel-managed.json`, and `bin/src/`) under
+`~/.config/orca-otel-plugin/bin/`, preserving any unrelated files in `bin/`.
+The installer refuses symlinks and unmanaged conflicting files in `bin/`.
 `--purge` also deletes `launcher-path`, `gtrace.json`, `activity.sqlite` and its `-wal`, `-shm`
 and `-journal` files. Other files and downloaded assets remain.
 
@@ -336,7 +339,7 @@ restore the original settings or restart with the new configuration.
 Example worker output for two activities during a receiver outage:
 
 ```text
-[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3-rc.1
+[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3-rc.2
 [orca-otel-plugin] INFO agent=orca_lr Coverage: pane_activity, task snapshots only
 [orca-otel-plugin] WARN agent=orca_lr activity=d20195f6680f executor=codex metrics failed HTTP 503 retry=1/3 delay_ms=1000
 [orca-otel-plugin] WARN agent=orca_lr activity=45e8a78e8c61 executor=unknown metrics failed HTTP 503 retry=1/3 delay_ms=1000
@@ -462,7 +465,7 @@ manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by han
    ~/.config/orca-otel-plugin/bin/orca-otel worker-start --environment local --spec "Task brief" --worktree current --agent codex --json
    ```
 
-   Only a successful `worker-start` receipt binds the child dispatch (`runId`, `taskId`, `dispatchId`) to the open coordinator operation, using the coordinator-measured dispatch start timestamp.
+   Only a successful `worker-start` receipt binds the child dispatch (`runId`, `taskId`, `dispatchId`) to the open coordinator operation, using the coordinator-measured dispatch start timestamp. Orca flags such as `--spec`, `--spec-file`, `--task`, `--item`, `--worktree`, and `--agent` are passed through verbatim; telemetry failures after a successful dispatch never fail or re-run `worker-start`.
 
 3. Settle each worker on `worker_done` or explicit termination:
    - Wrapper paths (no manual ID copying):
@@ -471,7 +474,7 @@ manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by han
    - Chat-wake paths:
      - `orca-otel worker-settle --run <runId> --task <taskId> --dispatch <dispatchId> --outcome succeeded|failed|cancelled|stopped|abandoned|exited|lost [--at <ms>]`
      - `orca-otel worker-settle --receipt <path|->`
-     - `orca-otel worker-settle --dispatch <dispatchId> --from-show` (fetches `worker-show` for that single dispatch and runs the same strict ownership check)
+     - `orca-otel worker-settle --dispatch <dispatchId> --from-show` (queries `orca orchestration worker-show --dispatch <dispatchId> --full --json` for that already-bound dispatch only, verifies `runId`/`taskId`/`dispatchId` and authoritative terminal status, and records the authoritative `dispatch.completedAt` timestamp without substituting delayed command execution time or misclassifying unknown/stopped states as `worker_done`)
 
    Each settlement verifies that hashed `runId`, `taskId`, `dispatchId` (and optional `--op`) match the bound `worker-start` record and that `settledAt > dispatchedAt`. It enqueues both signals in `activity.sqlite` and flushes OTLP immediately without waiting for the next pane activation.
 
@@ -486,9 +489,9 @@ manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by han
 ### Semantics and privacy
 
 - **Coordinator root (`orca.scope=coordinator_operation`)**: independent `invoke_agent` root span and `gen_ai.workflow.duration` DELTA histogram in seconds, carrying `orca.operation.id`, `orca.outcome`, `status`, and `final_status`.
-- **Child dispatch (`orca.scope=worker_dispatch`)**: child `invoke_agent` span parented to its `coordinator_operation` (`traceId` shared, `parentSpanId` set) and `gen_ai.workflow.duration` DELTA histogram with `orca.scope=worker_dispatch`. Carries `orca.timing.basis=dispatch_to_settlement` and `orca.settlement.source` (`worker_done`, `worker_stop`, `worker_abandon`, or `escalation`), plus hashed `orca.operation.id`, `orca.run.id`, `orca.task.id`, and `orca.dispatch.id`.
+- **Child dispatch (`orca.scope=worker_dispatch`)**: child `invoke_agent` span parented to its `coordinator_operation` (`traceId` shared, `parentSpanId` set) and `gen_ai.workflow.duration` DELTA histogram with `orca.scope=worker_dispatch`. Carries `orca.timing.basis=dispatch_to_settlement` and `orca.settlement.source` (`worker_done`, `worker_stop`, `worker_abandon`, `escalation`, or `termination`), plus hashed `orca.operation.id`, `orca.run.id`, `orca.task.id`, and `orca.dispatch.id`.
 - **Timing boundary**: represents coordinator dispatch-to-settlement wall time, not internal agent/model execution time. Errors use bounded `error.type=orca.<reason>` values.
-- **No content or plaintext identifiers**: task specs, reply bodies, commands, environment variables, credentials, and raw `runId`, `taskId`, `dispatchId`, or session identifiers are never persisted to SQLite, logged, or exported. All coordinator correlation IDs are SHA-256 hashed at the boundary and scoped by `queueId`, endpoint, and headers.
+- **No content, global scans, or plaintext identifiers**: task specs, reply bodies, commands, environment variables, credentials, and raw `runId`, `taskId`, `dispatchId`, or session identifiers are never persisted to SQLite, logged, or exported. The entrypoint never scans `worker-list`, `task-list`, or inboxes globally; `--from-show` queries only the explicitly bound dispatch. All coordinator correlation IDs are SHA-256 hashed at the boundary and scoped by `queueId`, endpoint, and headers.
 
 ## Development
 
@@ -505,7 +508,7 @@ npm run check
 npm test
 "$cli" plugin test . --json
 "$cli" plugin check . --json
-npm run package -- v0.1.3-rc.1
+npm run package -- v0.1.3-rc.2
 (cd dist && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 tar -xzf dist/orca-otel-plugin.tar.gz -C "$tmp"

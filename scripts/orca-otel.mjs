@@ -66,6 +66,24 @@ function tryJson(text) {
   }
 }
 
+function parseInstant(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 && value <= 18446744073709
+      ? value
+      : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  let ms = NaN;
+  if (/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{1,6})?$/.test(value)) {
+    ms = Date.parse(value.replace(" ", "T") + "Z");
+  } else if (/(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
+    ms = Date.parse(value);
+  }
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= 18446744073709
+    ? ms
+    : undefined;
+}
+
 function normalizeOutcome(raw, sourceOverride) {
   if (raw === "succeeded" || raw === "success")
     return {
@@ -81,7 +99,7 @@ function normalizeOutcome(raw, sourceOverride) {
   if (raw === "cancelled" || raw === "canceled" || raw === "cancellation")
     return {
       outcome: "cancellation",
-      settlementSource: sourceOverride ?? "worker_done",
+      settlementSource: sourceOverride ?? "termination",
       errorKind: "cancelled",
     };
   if (raw === "stopped")
@@ -104,12 +122,137 @@ function normalizeOutcome(raw, sourceOverride) {
     };
 }
 
-function normalizeShowStatus(status) {
-  if (status === "completed")
-    return normalizeOutcome("succeeded", "worker_done");
-  if (status === "failed") return normalizeOutcome("failed", "worker_done");
-  if (status === "cancelled" || status === "canceled")
-    return normalizeOutcome("cancelled", "worker_done");
+function classifyShowRecord(r) {
+  const d =
+    r?.dispatch && typeof r.dispatch === "object" ? r.dispatch : undefined;
+  const conciseState = firstId(r?.state, r?.worker?.state);
+  if (
+    conciseState === "unknown" ||
+    conciseState === "outcome_unknown" ||
+    conciseState === "unverifiable" ||
+    conciseState === "active" ||
+    conciseState === "running" ||
+    conciseState === "pending" ||
+    conciseState === "dispatched" ||
+    conciseState === "queued"
+  )
+    return undefined;
+  if (!d || typeof d.status !== "string") return undefined;
+
+  const stopReason = firstId(
+    d.stopReason,
+    d.stop_reason,
+    r?.stopReason,
+    r?.stop_reason,
+    r?.worker?.stopReason,
+  );
+  const taskResultRaw = r?.task?.result ?? d.result;
+  const taskResult =
+    typeof taskResultRaw === "string"
+      ? tryJson(taskResultRaw)
+      : taskResultRaw && typeof taskResultRaw === "object"
+        ? taskResultRaw
+        : undefined;
+
+  if (d.status === "completed") {
+    if (stopReason) return undefined;
+    if (
+      conciseState !== undefined &&
+      conciseState !== "completed" &&
+      conciseState !== "succeeded"
+    )
+      return undefined;
+    if (
+      taskResult?.provenance != null &&
+      (taskResult.provenance !== "worker_report" ||
+        taskResult.outcome !== "succeeded")
+    )
+      return undefined;
+    return { outcome: "success", settlementSource: "worker_done" };
+  }
+
+  if (d.status === "failed") {
+    if (
+      stopReason === "exited" ||
+      stopReason === "lost" ||
+      conciseState === "exited" ||
+      conciseState === "lost"
+    ) {
+      return {
+        outcome: "failure",
+        settlementSource: "escalation",
+        errorKind: stopReason ?? conciseState,
+      };
+    }
+    if (stopReason === "stopped" || conciseState === "stopped") {
+      return {
+        outcome: "cancellation",
+        settlementSource: "worker_stop",
+        errorKind: "stopped",
+      };
+    }
+    if (stopReason === "abandoned" || conciseState === "abandoned") {
+      return {
+        outcome: "cancellation",
+        settlementSource: "worker_abandon",
+        errorKind: "abandoned",
+      };
+    }
+    if (conciseState !== undefined && conciseState !== "failed")
+      return undefined;
+    if (taskResult) {
+      if (
+        taskResult.provenance === "worker_report" &&
+        taskResult.outcome === "failed"
+      ) {
+        return {
+          outcome: "failure",
+          settlementSource: "worker_done",
+          errorKind: "failure",
+        };
+      }
+      return {
+        outcome: "failure",
+        settlementSource: "escalation",
+        errorKind: stopReason ?? "failure",
+      };
+    }
+    return {
+      outcome: "failure",
+      settlementSource: "worker_done",
+      errorKind: "failure",
+    };
+  }
+
+  if (d.status === "cancelled" || d.status === "canceled") {
+    if (stopReason === "abandoned" || conciseState === "abandoned") {
+      return {
+        outcome: "cancellation",
+        settlementSource: "worker_abandon",
+        errorKind: "abandoned",
+      };
+    }
+    if (stopReason === "stopped" || conciseState === "stopped") {
+      return {
+        outcome: "cancellation",
+        settlementSource: "worker_stop",
+        errorKind: "stopped",
+      };
+    }
+    if (
+      conciseState !== undefined &&
+      conciseState !== "cancelled" &&
+      conciseState !== "canceled"
+    )
+      return undefined;
+    return {
+      outcome: "cancellation",
+      settlementSource: "termination",
+      errorKind: "cancelled",
+    };
+  }
+
+  return undefined;
 }
 
 function openStore() {
@@ -306,7 +449,12 @@ async function handleWorkerStart(args) {
   const opHash = opId ? hashOp(opId) : undefined;
   const caller = callerHash();
 
-  const preflight = openStore();
+  let preflight;
+  try {
+    preflight = openStore();
+  } catch {
+    console.error("[orca-otel] WARN telemetry storage unavailable");
+  }
   if (preflight) {
     try {
       if (opHash) {
@@ -350,58 +498,63 @@ async function handleWorkerStart(args) {
     process.exitCode = run.code;
     return;
   }
-  const parsed = tryJson(run.stdout);
-  const r = parsed?.result;
-  if (
-    parsed?.ok !== true ||
-    !r ||
-    typeof r !== "object" ||
-    r.failedStage != null ||
-    r.status === "failed" ||
-    r.status === "outcome_unknown" ||
-    r.startStatus === "failed" ||
-    r.startStatus === "outcome_unknown"
-  ) {
-    return;
-  }
-  const runId = firstId(
-    r.runId,
-    r.run?.id,
-    r.dispatch?.runId,
-    r.task?.runId,
-    r.task?.run_id,
-  );
-  const taskId = firstId(
-    r.taskId,
-    r.task?.id,
-    r.dispatch?.taskId,
-    r.dispatch?.task_id,
-  );
-  const dispatchId = firstId(
-    r.dispatchId,
-    r.dispatch?.id,
-    r.worker?.dispatchId,
-  );
-  if (!runId || !taskId || !dispatchId) return;
-
-  const opened = openStore();
-  if (!opened) return;
   try {
-    const bound = opened.store.bindDispatch({
-      opHash,
-      callerHash: caller,
-      runHash: hashRun(runId),
-      taskHash: hashTask(taskId),
-      dispatchHash: hashDispatch(dispatchId),
-      dispatchedAt,
-    });
-    if (!bound.ok) {
-      console.error(
-        `[orca-otel] WARN failed to bind worker dispatch: ${bound.reason}`,
-      );
+    const parsed = tryJson(run.stdout);
+    const r = parsed?.result;
+    if (
+      parsed?.ok !== true ||
+      !r ||
+      typeof r !== "object" ||
+      r.failedStage != null ||
+      ["failed", "outcome_unknown"].includes(r.status) ||
+      ["failed", "outcome_unknown"].includes(r.startStatus) ||
+      ["failed", "outcome_unknown"].includes(r.outcome) ||
+      ["failed", "outcome_unknown"].includes(r.readiness) ||
+      ["failed", "outcome_unknown"].includes(r.state)
+    ) {
+      return;
     }
-  } finally {
-    opened.store.db.close();
+    const runId = firstId(
+      r.runId,
+      r.run?.id,
+      r.dispatch?.runId,
+      r.task?.runId,
+      r.task?.run_id,
+    );
+    const taskId = firstId(
+      r.taskId,
+      r.task?.id,
+      r.dispatch?.taskId,
+      r.dispatch?.task_id,
+    );
+    const dispatchId = firstId(
+      r.dispatchId,
+      r.dispatch?.id,
+      r.worker?.dispatchId,
+    );
+    if (!runId || !taskId || !dispatchId) return;
+
+    const opened = openStore();
+    if (!opened) return;
+    try {
+      const bound = opened.store.bindDispatch({
+        opHash,
+        callerHash: caller,
+        runHash: hashRun(runId),
+        taskHash: hashTask(taskId),
+        dispatchHash: hashDispatch(dispatchId),
+        dispatchedAt,
+      });
+      if (!bound.ok) {
+        console.error(
+          `[orca-otel] WARN failed to bind worker dispatch: ${bound.reason}`,
+        );
+      }
+    } finally {
+      opened.store.db.close();
+    }
+  } catch {
+    console.error("[orca-otel] WARN failed to record telemetry");
   }
 }
 
@@ -478,73 +631,100 @@ async function handleCheck(args) {
     process.exitCode = run.code;
     return;
   }
-  const parsed = tryJson(run.stdout);
-  const r = parsed?.result;
-  if (parsed?.ok !== true || !r || typeof r !== "object") return;
-  const messages = Array.isArray(r.messages)
-    ? r.messages
-    : Array.isArray(r.delivery?.messages)
-      ? r.delivery.messages
-      : Array.isArray(r.rows)
-        ? r.rows
-        : [];
-  const fallbackRunId = firstId(
-    r.runId,
-    r.run?.id,
-    r.delivery?.runId,
-    r.delivery?.run_id,
-  );
-  const settlements = messages
-    .map((m) => parseCheckMessage(m, fallbackRunId))
-    .filter(Boolean);
-  if (!settlements.length) return;
-  const opened = openStore();
-  if (!opened) return;
   try {
-    let anyNew = false;
-    for (const item of settlements) {
-      const res = opened.store.settleDispatch({
-        opHash,
-        runHash: hashRun(item.runId),
-        taskHash: hashTask(item.taskId),
-        dispatchHash: hashDispatch(item.dispatchId),
-        outcome: item.outcome,
-        settlementSource: item.settlementSource,
-        errorKind: item.errorKind,
-        settledAt: measuredAt,
-        allowIdempotentReplay: true,
-      });
-      if (!res.ok) {
-        console.error(
-          `[orca-otel] WARN skipped settlement during check: ${res.reason}`,
-        );
-      } else if (!res.idempotent) {
-        anyNew = true;
+    const parsed = tryJson(run.stdout);
+    const r = parsed?.result;
+    if (parsed?.ok !== true || !r || typeof r !== "object") return;
+    const messages = Array.isArray(r.messages)
+      ? r.messages
+      : Array.isArray(r.delivery?.messages)
+        ? r.delivery.messages
+        : Array.isArray(r.rows)
+          ? r.rows
+          : [];
+    const fallbackRunId = firstId(
+      r.runId,
+      r.run?.id,
+      r.delivery?.runId,
+      r.delivery?.run_id,
+    );
+    const settlements = messages
+      .map((m) => parseCheckMessage(m, fallbackRunId))
+      .filter(Boolean);
+    if (!settlements.length) return;
+    const opened = openStore();
+    if (!opened) return;
+    try {
+      let anyNew = false;
+      for (const item of settlements) {
+        const res = opened.store.settleDispatch({
+          opHash,
+          runHash: hashRun(item.runId),
+          taskHash: hashTask(item.taskId),
+          dispatchHash: hashDispatch(item.dispatchId),
+          outcome: item.outcome,
+          settlementSource: item.settlementSource,
+          errorKind: item.errorKind,
+          settledAt: measuredAt,
+          allowIdempotentReplay: true,
+        });
+        if (!res.ok) {
+          console.error(
+            `[orca-otel] WARN skipped settlement during check: ${res.reason}`,
+          );
+        } else if (!res.idempotent) {
+          anyNew = true;
+        }
       }
+      if (anyNew) await flushStore(opened.store);
+    } finally {
+      opened.store.db.close();
     }
-    if (anyNew) await flushStore(opened.store);
-  } finally {
-    opened.store.db.close();
+  } catch {
+    console.error("[orca-otel] WARN failed to record telemetry");
   }
 }
 
-async function fetchShowIds(dispatchId, scopeFlags) {
+async function fetchShowRecord(dispatchId, scopeFlags) {
   const show = await runOrca([
     "worker-show",
     "--dispatch",
     dispatchId,
     ...scopeFlags,
+    "--full",
     "--json",
   ]);
   if (show.code !== 0) return;
   const parsed = tryJson(show.stdout);
-  const d = parsed?.result?.dispatch;
-  if (parsed?.ok !== true || !d || typeof d !== "object") return;
-  if (d.id != null && d.id !== dispatchId) return;
-  const runId = firstId(d.runId, d.run_id);
-  const taskId = firstId(d.taskId, d.task_id);
+  const r = parsed?.result;
+  if (parsed?.ok !== true || !r || typeof r !== "object") return;
+  const d =
+    r.dispatch && typeof r.dispatch === "object" ? r.dispatch : undefined;
+  if (d) {
+    if (d.id !== dispatchId) return;
+    if (r.dispatchId != null && r.dispatchId !== dispatchId) return;
+  } else if (r.dispatchId !== dispatchId) {
+    return;
+  }
+  const dRun = firstId(d?.runId, d?.run_id);
+  const rRun = firstId(r.runId, r.run_id);
+  if (dRun && rRun && dRun !== rRun) return;
+  const runId = dRun ?? rRun;
+
+  const dTask = firstId(d?.taskId, d?.task_id);
+  const rTask = firstId(r.taskId, r.task_id);
+  if (dTask && rTask && dTask !== rTask) return;
+  const taskId = dTask ?? rTask;
   if (!runId || !taskId) return;
-  return { runId, taskId, status: d.status };
+
+  return {
+    runId,
+    taskId,
+    dispatchId,
+    hasFull: !!d,
+    completedAt: parseInstant(d?.completedAt ?? d?.completed_at),
+    classified: classifyShowRecord(r),
+  };
 }
 
 async function handleTerminate(command, args) {
@@ -567,60 +747,95 @@ async function handleTerminate(command, args) {
     process.exitCode = run.code;
     return;
   }
-  const parsed = tryJson(run.stdout);
-  const r = parsed?.result;
-  if (parsed?.ok !== true || !r || typeof r !== "object") return;
-  if (
-    command === "worker-stop" &&
-    (r.processAction === "stop_unknown" || r.status === "stop_unknown")
-  )
-    return;
-
-  const dispatchId = firstId(
-    r.dispatchId,
-    r.dispatch?.id,
-    r.worker?.dispatchId,
-    dispatchArg,
-  );
-  if (!dispatchId) return;
-  let runId = firstId(r.runId, r.dispatch?.runId, r.run?.id);
-  let taskId = firstId(r.taskId, r.dispatch?.taskId, r.task?.id);
-  if (!runId || !taskId) {
-    const shown = await fetchShowIds(dispatchId, scopeFlags);
-    if (shown) {
-      runId = shown.runId;
-      taskId = shown.taskId;
-    }
-  }
-  if (!runId || !taskId) {
-    console.error(
-      "[orca-otel] WARN could not verify dispatch ownership after termination",
-    );
-    return;
-  }
-  const opened = openStore();
-  if (!opened) return;
   try {
-    const res = opened.store.settleDispatch({
-      opHash,
-      runHash: hashRun(runId),
-      taskHash: hashTask(taskId),
-      dispatchHash: hashDispatch(dispatchId),
-      outcome: "cancellation",
-      settlementSource:
-        command === "worker-stop" ? "worker_stop" : "worker_abandon",
-      errorKind: command === "worker-stop" ? "stopped" : "abandoned",
-      settledAt: measuredAt,
-    });
-    if (!res.ok) {
-      console.error(
-        `[orca-otel] WARN dispatch settlement rejected: ${res.reason}`,
-      );
+    const parsed = tryJson(run.stdout);
+    const r = parsed?.result;
+    if (parsed?.ok !== true || !r || typeof r !== "object") return;
+    if (
+      command === "worker-stop" &&
+      (r.processAction === "stop_unknown" || r.status === "stop_unknown")
+    )
       return;
+
+    const dispatchId = firstId(
+      r.dispatchId,
+      r.dispatch?.id,
+      r.worker?.dispatchId,
+      dispatchArg,
+    );
+    if (!dispatchId) return;
+    const opened = openStore();
+    if (!opened) return;
+    try {
+      const bound = opened.store.hasBoundDispatch(
+        hashDispatch(dispatchId),
+        opHash,
+      );
+      if (!bound.ok) {
+        console.error(
+          `[orca-otel] WARN dispatch settlement rejected: ${bound.reason}`,
+        );
+        return;
+      }
+      let runId = firstId(r.runId, r.dispatch?.runId, r.run?.id);
+      let taskId = firstId(r.taskId, r.dispatch?.taskId, r.task?.id);
+      let completedAt = parseInstant(
+        r.completedAt ?? r.dispatch?.completedAt ?? r.dispatch?.completed_at,
+      );
+      if (!runId || !taskId || (explicitAt === undefined && !completedAt)) {
+        const shown = await fetchShowRecord(dispatchId, scopeFlags);
+        if (shown) {
+          if (runId && shown.runId !== runId) {
+            console.error(
+              "[orca-otel] WARN dispatch settlement rejected: ownership_mismatch",
+            );
+            return;
+          }
+          if (taskId && shown.taskId !== taskId) {
+            console.error(
+              "[orca-otel] WARN dispatch settlement rejected: ownership_mismatch",
+            );
+            return;
+          }
+          runId ??= shown.runId;
+          taskId ??= shown.taskId;
+          completedAt ??= shown.completedAt;
+        }
+      }
+      if (!runId || !taskId) {
+        console.error(
+          "[orca-otel] WARN could not verify dispatch ownership after termination",
+        );
+        return;
+      }
+      const settledAt =
+        explicitAt ??
+        (completedAt && completedAt > bound.dispatchedAt
+          ? completedAt
+          : measuredAt);
+      const res = opened.store.settleDispatch({
+        opHash,
+        runHash: hashRun(runId),
+        taskHash: hashTask(taskId),
+        dispatchHash: hashDispatch(dispatchId),
+        outcome: "cancellation",
+        settlementSource:
+          command === "worker-stop" ? "worker_stop" : "worker_abandon",
+        errorKind: command === "worker-stop" ? "stopped" : "abandoned",
+        settledAt,
+      });
+      if (!res.ok) {
+        console.error(
+          `[orca-otel] WARN dispatch settlement rejected: ${res.reason}`,
+        );
+        return;
+      }
+      await flushStore(opened.store);
+    } finally {
+      opened.store.db.close();
     }
-    await flushStore(opened.store);
-  } finally {
-    opened.store.db.close();
+  } catch {
+    console.error("[orca-otel] WARN failed to record telemetry");
   }
 }
 
@@ -652,14 +867,15 @@ function parseReceiptInput(rawText) {
   }
   if (rootObj.dispatch && typeof rootObj.dispatch === "object") {
     const d = rootObj.dispatch;
-    const mapped = normalizeShowStatus(d.status);
-    if (!mapped) throw Error("Dispatch in receipt is not settled");
+    const classified = classifyShowRecord(rootObj);
+    if (!classified) throw Error("Dispatch in receipt is not settled");
     return [
       {
         runId: firstId(d.runId, d.run_id),
         taskId: firstId(d.taskId, d.task_id),
         dispatchId: firstId(d.id, d.dispatchId),
-        ...mapped,
+        ...classified,
+        at: parseInstant(d.completedAt ?? d.completed_at),
       },
     ];
   }
@@ -762,24 +978,36 @@ async function handleWorkerSettle(args) {
         process.exitCode = 1;
         return;
       }
+      const bound = store.hasBoundDispatch(hashDispatch(dispatchId), opHash);
+      if (!bound.ok) {
+        console.error(`Dispatch settlement rejected: ${bound.reason}`);
+        process.exitCode = 1;
+        return;
+      }
       const scopeFlags = [];
       if (values.environment)
         scopeFlags.push("--environment", values.environment);
       if (values["pairing-code"])
         scopeFlags.push("--pairing-code", values["pairing-code"]);
-      const shown = await fetchShowIds(dispatchId, scopeFlags);
-      if (!shown) {
-        console.error("Failed to fetch authoritative dispatch state");
+      const shown = await fetchShowRecord(dispatchId, scopeFlags);
+      if (!shown || !shown.hasFull || !shown.classified || !shown.completedAt) {
+        console.error(
+          "Authoritative worker-show terminal state or completedAt unavailable",
+        );
         process.exitCode = 1;
         return;
       }
-      const showMapped = normalizeShowStatus(shown.status);
-      if (!showMapped) {
-        console.error("Dispatch is not in a terminal state");
+      if (explicitAt !== undefined && explicitAt !== shown.completedAt) {
+        console.error("Explicit --at conflicts with authoritative completedAt");
         process.exitCode = 1;
         return;
       }
-      if (mapped && mapped.outcome !== showMapped.outcome) {
+      if (
+        mapped &&
+        (mapped.outcome !== shown.classified.outcome ||
+          (values.source &&
+            mapped.settlementSource !== shown.classified.settlementSource))
+      ) {
         console.error("Dispatch outcome conflicts with Orca dispatch state");
         process.exitCode = 1;
         return;
@@ -789,8 +1017,8 @@ async function handleWorkerSettle(args) {
           runId: shown.runId,
           taskId: shown.taskId,
           dispatchId,
-          ...(mapped ?? showMapped),
-          at: explicitAt,
+          ...shown.classified,
+          at: shown.completedAt,
         },
       ];
     } else {

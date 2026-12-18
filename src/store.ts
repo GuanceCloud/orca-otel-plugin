@@ -10,7 +10,11 @@ const maxTimestamp = 18446744073709;
 export const maxRetries = 3;
 export type CoordinatorOutcome = "success" | "failure" | "cancellation";
 export type SettlementSource =
-  "worker_done" | "worker_stop" | "worker_abandon" | "escalation";
+  | "worker_done"
+  | "worker_stop"
+  | "worker_abandon"
+  | "escalation"
+  | "termination";
 export type JobMeta =
   | {
       kind: "coordinator_operation";
@@ -45,7 +49,8 @@ const validSource = (value: unknown): value is SettlementSource =>
   value === "worker_done" ||
   value === "worker_stop" ||
   value === "worker_abandon" ||
-  value === "escalation";
+  value === "escalation" ||
+  value === "termination";
 
 export class Store {
   db: DatabaseSync;
@@ -296,6 +301,25 @@ export class Store {
         this.prefix + callerHash,
       ) as { opHash: string; startedAt: number } | undefined;
     return row;
+  }
+
+  hasBoundDispatch(dispatchHash: string, opHash?: string) {
+    if (
+      !validHash(dispatchHash) ||
+      (opHash !== undefined && !validHash(opHash))
+    )
+      return { ok: false as const, reason: "invalid_input" as const };
+    const row = this.db
+      .prepare(
+        "SELECT op_hash AS opHash, status, dispatched_at AS dispatchedAt FROM coord_dispatches WHERE dispatch_key=?",
+      )
+      .get(this.prefix + dispatchHash) as
+      { opHash: string; status: string; dispatchedAt: number } | undefined;
+    if (!row)
+      return { ok: false as const, reason: "unknown_dispatch" as const };
+    if (opHash !== undefined && row.opHash !== opHash)
+      return { ok: false as const, reason: "operation_mismatch" as const };
+    return { ok: true as const, ...row };
   }
 
   bindDispatch(input: {

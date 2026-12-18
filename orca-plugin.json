@@ -4,7 +4,7 @@
   "id": "guance-gtrace",
   "name": "Orca Telemetry",
   "description": "Exports pane activity, executor and task observations over OTLP. Observes terminal launch and prompt metadata without recording text.",
-  "version": "0.1.3-rc.1",
+  "version": "0.1.3-rc.2",
   "engines": {
     "orca": ">=1.4.299"
   },
