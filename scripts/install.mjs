@@ -2,7 +2,7 @@ import { cliInvocation, resolveCLI } from "./cli.mjs";
 import { spawnSync } from "node:child_process";
 import { isatty } from "node:tty";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -196,6 +196,7 @@ function install() {
     if (v.purge)
       for (const name of [
         "gtrace.json",
+        "launcher-path",
         "activity.sqlite",
         "activity.sqlite-shm",
         "activity.sqlite-wal",
@@ -299,6 +300,22 @@ function install() {
       renameSync(tmp, file);
     } finally {
       rmSync(tmp, { force: true });
+    }
+    // Keep an optional fallback for nonstandard Unix installations. The
+    // worker independently checks trust and executable identity on every use.
+    if (process.platform !== "win32") {
+      const hint = join(root, "launcher-path");
+      const path = realpathSync(cli);
+      const name = process.platform === "darwin" ? "orca" : "orca-ide";
+      if (basename(path) === name && !(statSync(path).mode & 0o022)) {
+        const temporary = join(root, randomUUID());
+        try {
+          writeFileSync(temporary, path, { flag: "wx", mode: 0o600 });
+          renameSync(temporary, hint);
+        } finally {
+          rmSync(temporary, { force: true });
+        }
+      } else rmSync(hint, { force: true });
     }
     host("restart", key);
   }

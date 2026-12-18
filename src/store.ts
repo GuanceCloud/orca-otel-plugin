@@ -1,7 +1,7 @@
 import type { Dispatch } from "./dispatch.ts";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import type { Change, Interval } from "./activity.ts";
+import { hash, type Change, type Interval } from "./activity.ts";
 import type { Signal } from "./export.ts";
 
 const retention = 7 * 86400000;
@@ -28,6 +28,8 @@ export class Store {
     tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0, owner TEXT, created INTEGER,
     PRIMARY KEY(pane,start,signal));
   CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,trace TEXT,span TEXT);
+  CREATE TABLE IF NOT EXISTS discovery(destination TEXT PRIMARY KEY,since INTEGER);
+  CREATE TABLE IF NOT EXISTS worker_queues(destination TEXT,queue TEXT PRIMARY KEY);
   CREATE INDEX IF NOT EXISTS due_idx ON jobs(due);
   `);
     this.db.exec("BEGIN IMMEDIATE");
@@ -60,15 +62,35 @@ export class Store {
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
   }
-  dispatched(id: string) {
+  discoveryStart() {
+    this.db
+      .prepare("INSERT OR IGNORE INTO discovery VALUES(?,?)")
+      .run(this.prefix, Date.now());
+    return this.db
+      .prepare("SELECT since FROM discovery WHERE destination=?")
+      .get(this.prefix)!.since as number;
+  }
+  // Preserve the queue keys, leases and completed-dispatch ledger from v0.1.2.
+  workerQueue(run: string) {
+    return hash("worker", this.prefix.slice(0, -1), run);
+  }
+  register(run: string) {
+    const queue = this.workerQueue(run);
+    this.db
+      .prepare("INSERT OR IGNORE INTO worker_queues VALUES(?,?)")
+      .run(this.prefix, queue + ":");
+    return queue;
+  }
+  dispatched(id: string, run?: string) {
     return this.db
       .prepare(
         "SELECT trace AS traceId,span AS spanId FROM dispatches WHERE id=?",
       )
-      .get(this.prefix + id) as { traceId: string; spanId: string } | undefined;
+      .get((run ? this.workerQueue(run) + ":" : this.prefix) + id) as
+      { traceId: string; spanId: string } | undefined;
   }
-  enqueue(d: Dispatch) {
-    const id = this.prefix + d.pane;
+  enqueue(d: Dispatch, run?: string) {
+    const id = (run ? this.register(run) + ":" : this.prefix) + d.pane;
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -169,13 +191,21 @@ export class Store {
     const job = this.db
       .prepare(
         `UPDATE jobs SET owner=?,due=? WHERE rowid=(
-    SELECT rowid FROM jobs WHERE (due<=? OR (tries>${maxRetries} AND owner IS NULL)) AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
+    SELECT rowid FROM jobs WHERE (due<=? OR (tries>${maxRetries} AND owner IS NULL)) AND
+      (substr(pane,1,?)=? OR substr(pane,1,instr(pane,':')) IN
+       (SELECT queue FROM worker_queues WHERE destination=?)) ORDER BY due,rowid LIMIT 1
   ) RETURNING *`,
       )
-      .get(randomUUID(), now + 30000, now, this.prefix.length, this.prefix) as
-      Job | undefined;
+      .get(
+        randomUUID(),
+        now + 30000,
+        now,
+        this.prefix.length,
+        this.prefix,
+        this.prefix,
+      ) as Job | undefined;
     if (job) {
-      job.pane = job.pane.slice(this.prefix.length);
+      job.pane = job.pane.slice(job.pane.indexOf(":") + 1);
       const raw = (job as Job & { dispatch?: string }).dispatch;
       if (raw) job.worker = JSON.parse(raw);
     }

@@ -1,5 +1,6 @@
 import { receipt } from "./response.ts";
-import { activityId, type Interval } from "./activity.ts";
+import { validWorkers } from "./dispatch.ts";
+import { hash, activityId, type Interval } from "./activity.ts";
 import { resource, url, type Config } from "./config.ts";
 
 // OTLP protobuf subset: length-delimited messages, enums, fixed64 timestamps and doubles.
@@ -72,7 +73,12 @@ function workerFields(
   c: Config,
 ) {
   const fields = { ...worker.fields };
-  if (c.captureContent === "worker")
+  if (
+    c.captureContent === "worker" &&
+    c.workers?.runId &&
+    validWorkers(c.workers) &&
+    fields["orca.run.id"] === hash("orca.run.v1", c.workers.runId)
+  )
     for (const k of ["input", "output"] as const) {
       const value = worker[k];
       if (!value) continue;
@@ -131,7 +137,7 @@ export function encode(
   const point = field(
     1,
     ...attrs(9, {
-      ...(worker ? { "orca.scope": "worker_dispatch" } : {}),
+      "orca.scope": worker ? "worker_dispatch" : "pane_activity",
       final_status: span.fields.final_status,
       status: span.fields.status === "ok" ? "completed" : "error",
     }),

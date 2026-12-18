@@ -1,8 +1,8 @@
 import { hash, type Outcome, type Interval } from "./activity.ts";
 
 export type Workers = {
-  runId: string;
-  cli: string;
+  runId?: string;
+  cli?: string;
   // Supplied out of band by a trusted initiator, never from CLI text.
   contexts?: {
     runId: string;
@@ -25,16 +25,20 @@ export type Dispatch = Interval & {
 export const validDispatch = (id: unknown): id is string =>
   typeof id === "string" && /^ctx_[a-f0-9]{12}$/.test(id);
 export const key = (id: string) => hash("orca.dispatch.v1", id);
+export const validRun = (id: unknown): id is string =>
+  typeof id === "string" && /^run_[a-f0-9]{12}$/.test(id);
 export function validWorkers(w: Workers) {
   return (
     !!w &&
-    typeof w.runId === "string" &&
-    /^run_[a-f0-9]{12}$/.test(w.runId) &&
-    typeof w.cli === "string" &&
-    w.cli.length <= 4096 &&
-    !/[\x00-\x1f]/.test(w.cli) &&
-    /^\/(?:[^/\0\r\n]+\/)*(orca-ide|orca)$/.test(w.cli) &&
-    !w.cli.split("/").some((v) => v === ".." || v === ".") &&
+    typeof w === "object" &&
+    !Array.isArray(w) &&
+    (w.runId === undefined || validRun(w.runId)) &&
+    (w.cli === undefined ||
+      (typeof w.cli === "string" &&
+        w.cli.length <= 4096 &&
+        !/[\x00-\x1f]/.test(w.cli) &&
+        /^\/(?:[^/\0\r\n]+\/)*(orca-ide|orca)$/.test(w.cli) &&
+        !w.cli.split("/").some((v) => v === ".." || v === "."))) &&
     Object.keys(w).every((k) => ["runId", "cli", "contexts"].includes(k))
   );
 }
@@ -192,12 +196,21 @@ export function verified(show: Row, id: string, run: string) {
   return d as Row;
 }
 
+// Orca mixes SQLite CURRENT_TIMESTAMP (UTC) and ISO timestamps.
+function instant(value: unknown) {
+  if (typeof value !== "string") return NaN;
+  if (/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(value))
+    return Date.parse(value.replace(" ", "T") + "Z");
+  return /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : NaN;
+}
+
 export function normalize(
   show: Row,
   row: Row,
   w: Workers,
 ): Dispatch | undefined {
-  const d = verified(show, row.dispatchId, w.runId);
+  if (!validRun(row.runId)) return;
+  const d = verified(show, row.dispatchId, row.runId);
   if (
     !d ||
     row.runId !== d.runId ||
@@ -206,8 +219,8 @@ export function normalize(
   )
     return;
   const outcome = terminal(d.status);
-  const start = Date.parse(d.dispatchedAt),
-    end = Date.parse(d.completedAt);
+  const start = instant(d.dispatchedAt),
+    end = instant(d.completedAt);
   if (
     !outcome ||
     end > Date.now() + 60000 ||

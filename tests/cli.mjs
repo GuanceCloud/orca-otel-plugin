@@ -61,7 +61,7 @@ test(
     const log = join(home, "calls");
     const script = `#!/bin/sh
 echo "$0 $2" >>"$HOME/calls"
-echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"pluginKey":"local.guance-gtrace","contentHash":"${"b".repeat(64)}","version":"0.1.1","plugin":{"status":"idle"},"removed":true}}'
+echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"pluginKey":"local.guance-gtrace","contentHash":"${"b".repeat(64)}","version":"0.1.2","plugin":{"status":"idle"},"removed":true}}'
 `;
     const invoke = (options, ...args) =>
       execFileSync(
@@ -82,7 +82,11 @@ echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"plug
     ]) {
       writeFileSync(log, "");
       invoke(selected, "--endpoint", "http://127.0.0.1");
+      const hint = join(home, ".config/orca-otel-plugin/launcher-path");
+      if (expected === ide) assert.equal(readFileSync(hint, "utf8"), ide);
+      else assert(!existsSync(hint));
       invoke(selected, "--uninstall", "--purge");
+      assert(!existsSync(hint));
       assert.deepEqual(
         readFileSync(log, "utf8").trim().split("\n"),
         [

@@ -193,7 +193,23 @@ async function until(fn) {
   }
   assert.fail("timeout");
 }
-test("activated plugin runs a scoped CLI, follows pages and exports independent protobuf signals", async (t) => {
+// Simulate a restart with dispatches completed while the plugin was down.
+function earlierActivation(dir, cfg) {
+  const store = new Store(
+    join(dir, "activity.sqlite"),
+    hash(
+      "queue",
+      cfg.queueId ?? "manual",
+      url(cfg, "traces").href,
+      url(cfg, "metrics").href,
+      [],
+    ),
+  );
+  store.discoveryStart();
+  store.db.exec("UPDATE discovery SET since=1");
+  store.db.close();
+}
+test("activated plugin runs an unbound CLI, follows pages and exports independent protobuf signals", async (t) => {
   const old = process.env.HOME,
     home = mkdtempSync(join(tmpdir(), "dispatch-"));
   process.env.HOME = home;
@@ -226,6 +242,7 @@ test("activated plugin runs a scoped CLI, follows pages and exports independent 
   };
   const save = () => writeFileSync(file, JSON.stringify(cfg));
   save();
+  earlierActivation(dir, cfg);
   const a = show(),
     b = show(retry, "failed"),
     c = show(child, "cancelled");
@@ -238,13 +255,13 @@ test("activated plugin runs a scoped CLI, follows pages and exports independent 
     `#!${process.execPath}
  const fs=require("node:fs"),args=process.argv.slice(2),cmd=args[1],get=k=>args[args.indexOf(k)+1];
  const {shows,task,message,runId}=${JSON.stringify(fixtures)};
- if(args[0]!=="orchestration"||get("--environment")!=="local"||!args.includes("--full")||process.env.ORCA_TERMINAL_HANDLE||cmd!=="worker-show"&&get("--run")!==runId)process.exit(1);
+ if(args[0]!=="orchestration"||get("--environment")!=="local"||!args.includes("--full")||process.env.ORCA_TERMINAL_HANDLE||(cmd==="task-list"||cmd==="inbox"?get("--run")!==runId:args.includes("--run")))process.exit(1);
  fs.appendFileSync("calls",cmd+"\\n");
  let result;
  if(cmd==="worker-list"){
  const tail=get("--cursor")==="opaque:2";
  const taskId=task.id;const workers=(tail?[shows[0],shows[2]]:[shows[0],shows[1]]).map(${row.toString()});
- result={workers,scope:{run:runId,source:"flag"},page:{hasMore:!tail,nextCursor:tail?null:"opaque:2"}};
+ result={workers,scope:{source:"all"},page:{hasMore:!tail,nextCursor:tail?null:"opaque:2"}};
  }else if(cmd==="worker-show")result=shows.find(s=>s.dispatch.id===get("--dispatch"));
  else if(cmd==="task-list")result={tasks:[task],runId};
  else if(cmd==="inbox")result={messages:[message]};
@@ -336,6 +353,7 @@ test("activated plugin runs a scoped CLI, follows pages and exports independent 
   await deactivate();
   assert.equal(traces.length, 3);
   cfg.queueId = "different";
+  earlierActivation(dir, cfg);
   save();
   activate(host);
   await until(() => traces.length === 6 && metrics.length === 6);
@@ -363,13 +381,14 @@ test("events recover a late report, pause after policy changes and abort a stall
   };
   const save = () => writeFileSync(file, JSON.stringify(cfg));
   save();
+  earlierActivation(dir, cfg);
   const s = show();
   s.dispatch.dispatchedAt = new Date(Date.now() - 5000).toISOString();
   s.dispatch.completedAt = new Date().toISOString();
   const responses = {
     "worker-list": {
       workers: [row(s)],
-      scope: { source: "flag", run: runId },
+      scope: { source: "all" },
       page: { hasMore: false },
     },
     "worker-show": s,
@@ -506,6 +525,8 @@ test("short header values never discard the surrounding field", () => {
 });
 
 function scans(t, store, lookup) {
+  store.discoveryStart();
+  store.db.exec("UPDATE discovery SET since=1");
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const logs = [];
@@ -537,7 +558,7 @@ function scans(t, store, lookup) {
   };
 }
 const page = (workers, nextCursor) => ({
-  scope: { source: "flag", run: runId },
+  scope: { source: "all" },
   workers,
   page: { hasMore: !!nextCursor, nextCursor },
 });
@@ -563,7 +584,7 @@ for (const failure of ["task-list", "inbox"])
         return { messages: [message] };
       });
       await scan();
-      assert.equal(store.dispatched(key(id)), undefined);
+      assert.equal(store.dispatched(key(id), runId), undefined);
       fail = false;
       await scan();
       await scan(true);
@@ -585,6 +606,7 @@ for (const failure of ["task-list", "inbox"])
       t.after(() => receiver.close());
       const config = {
         endpoint: "http://127.0.0.1:" + receiver.address().port,
+        workers: w,
         captureContent: "worker",
       };
       for (let n = 0; n < 2; n++) {
@@ -649,17 +671,17 @@ test("fresh head, changed status and late report progress independently of snaps
     assert.equal(calls.filter((x) => x === "worker-list").length, 2);
     assert(calls.length <= 34);
     if (round === 1) {
-      assert(!store.dispatched(key(id)));
+      assert(!store.dispatched(key(id), runId));
       active.dispatch.status = "completed";
       items.unshift(show(child));
     }
     if (round === 2) {
       for (const i of [id, child, active.dispatch.id, items[29].dispatch.id])
-        assert(store.dispatched(key(i)), i);
+        assert(store.dispatched(key(i), runId), i);
       assert.match(
         store.db
           .prepare("SELECT dispatch FROM jobs WHERE pane=? AND signal='traces'")
-          .get("scope:" + key(id)).dispatch,
+          .get(store.workerQueue(runId) + ":" + key(id)).dispatch,
         /answer/,
       );
     }
@@ -750,6 +772,11 @@ test("revoked content stays stripped across leases, policy changes, restart and 
   await deactivate();
   assert.equal(jobs().find((x) => x.signal === "traces").tries, 1);
   hold = false;
+  // Metadata queues now drain across Runs. Keep the metric pending while
+  // checking that privacy cleanup alone never changes leases or retry state.
+  store.db
+    .prepare("UPDATE jobs SET due=? WHERE signal='metrics'")
+    .run(Date.now() + 30000);
   for (const changes of [
     { workers: undefined },
     { workers: { ...cfg.workers, runId: "run_111111111111" } },
@@ -795,4 +822,305 @@ test("revoked content stays stripped across leases, policy changes, restart and 
       traces[1],
     ).resourceSpans[0].scopeSpans[0].spans[0];
   assert.equal(span.traceId.toString("hex"), traceId);
+});
+
+test("unconfigured discovery shares idle and startup recovery with panes without widening legacy consent", async (t) => {
+  const old = process.env.HOME;
+  const home = (process.env.HOME = mkdtempSync(join(tmpdir(), "auto-")));
+  const dir = join(home, ".config/orca-otel-plugin");
+  const bin = join(
+    home,
+    process.platform === "darwin"
+      ? "Applications/Orca.app/Contents/Resources/bin"
+      : ".local/bin",
+  );
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const cli = join(bin, process.platform === "darwin" ? "orca" : "orca-ide");
+  const config = join(dir, "gtrace.json");
+  let now = Date.now(),
+    emit,
+    tick;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setInterval", (fn) => {
+    tick = fn;
+    return { unref() {} };
+  });
+  const traces = [],
+    metrics = [],
+    logs = [];
+  const server = createServer(async (req, res) => {
+    const parts = [];
+    for await (const chunk of req) parts.push(chunk);
+    (req.url.endsWith("llm") ? traces : metrics).push(Buffer.concat(parts));
+    res.end();
+  });
+  t.after(async () => {
+    await deactivate();
+    server.close();
+    process.env.HOME = old;
+    rmSync(home, { recursive: true, force: true });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const cfg = {
+    enabled: true,
+    endpoint: "http://127.0.0.1:" + server.address().port,
+  };
+  const save = () => writeFileSync(config, JSON.stringify(cfg));
+  save();
+  const host = {
+    events: {
+      on(_, fn) {
+        emit = fn;
+        return { dispose() {} };
+      },
+    },
+    log: (m) => logs.push(m),
+  };
+  const other = "run_111111111111";
+  const items = [show(), show(retry, "active")];
+  items[0].dispatch.completedAt = new Date(now - 1000).toISOString();
+  items[0].dispatch.dispatchedAt = new Date(now - 2000).toISOString();
+  items[1].dispatch.runId = other;
+  const update = () =>
+    writeFileSync(join(home, "items"), JSON.stringify(items));
+  const complete = (s) =>
+    Object.assign(s.dispatch, {
+      status: "completed",
+      dispatchedAt: new Date(now - 120000).toISOString(),
+      completedAt: new Date(now).toISOString(),
+      progressNote: "PRIVATE",
+    });
+  update();
+  const calls = () => readFileSync(join(home, "calls"), "utf8");
+  writeFileSync(join(home, "calls"), "");
+  writeFileSync(
+    cli,
+    `#!${process.execPath}
+const fs=require("fs"),args=process.argv.slice(2),cmd=args[1];
+const items=JSON.parse(fs.readFileSync("items"));
+fs.appendFileSync("calls",cmd+"\\n");
+if(args.includes("--run")||args[args.indexOf("--environment")+1]!=="local")process.exit(2);
+const result=cmd==="worker-list"?{scope:{source:"all"},page:{hasMore:false},workers:items.map(({dispatch:d})=>({runId:d.runId,dispatchStatus:d.status,dispatchId:d.id,taskId:d.taskId}))}:cmd==="worker-show"?items.find(x=>x.dispatch.id===args[args.indexOf("--dispatch")+1]):null;
+console.log(JSON.stringify({ok:true,result}));`,
+    { mode: 0o700 },
+  );
+  activate(host);
+  for (const state of ["working", "done", "done"]) {
+    const at = state === "working" ? 1 : 2;
+    emit({
+      state,
+      receivedAt: at,
+      paneKey: "reused",
+      mainAgent: { state, stateStartedAt: at, outcome: "success" },
+    });
+  }
+  await wait(0);
+  tick();
+  await until(
+    () =>
+      traces.length === 1 &&
+      metrics.length === 1 &&
+      calls().includes("worker-show"),
+  );
+  await wait(150);
+  now += 16000;
+  complete(items[1]);
+  const fresh = show(child);
+  complete(fresh);
+  items.unshift(fresh);
+  update();
+  tick();
+  await until(() => traces.length === 3 && metrics.length === 3);
+  await deactivate();
+  now += 16000;
+  const late = show("ctx_111111111111");
+  complete(late);
+  late.dispatch.runId = "run_222222222222";
+  items.push(late);
+  update();
+  Object.assign(cfg, {
+    workers: { runId, contexts: [context] },
+    captureContent: "worker",
+  });
+  save();
+  activate(host);
+  await until(() => traces.length === 4 && metrics.length === 4);
+  await deactivate();
+  assert.doesNotMatch(calls(), /task-list|inbox/);
+  const p = proto.opentelemetry.proto.collector;
+  const attrs = (s) =>
+    Object.fromEntries(s.attributes.map((a) => [a.key, a.value.stringValue]));
+  const spans = traces.map(
+    (b) =>
+      p.trace.v1.ExportTraceServiceRequest.decode(b).resourceSpans[0]
+        .scopeSpans[0].spans[0],
+  );
+  const points = metrics.map(
+    (b) =>
+      p.metrics.v1.ExportMetricsServiceRequest.decode(b).resourceMetrics[0]
+        .scopeMetrics[0].metrics[0].histogram.dataPoints[0],
+  );
+  for (const values of [spans, points])
+    assert.deepEqual(values.map((s) => attrs(s)["orca.scope"]).sort(), [
+      "pane_activity",
+      ...Array(3).fill("worker_dispatch"),
+    ]);
+  assert.equal(
+    new Set(spans.slice(1).map((s) => attrs(s)["orca.run.id"])).size,
+    3,
+  );
+  assert(spans.every((s) => !s.parentSpanId));
+  assert.doesNotMatch(
+    [
+      ...traces,
+      ...metrics,
+      ...logs,
+      readFileSync(join(dir, "activity.sqlite")),
+    ].join(" "),
+    /PRIVATE|run_1111|ctx_1111|task_bbbb/,
+  );
+  cfg.enabled = false;
+  save();
+  const before = calls();
+  activate(host);
+  await deactivate();
+  assert.equal(calls(), before);
+});
+
+test("mixed Run history beyond 100, scope changes and creator isolation", async (t) => {
+  const store = new Store(":memory:", "dest");
+  let now = Date.now(),
+    calls = [],
+    bad = true;
+  t.mock.method(Date, "now", () => now);
+  const other = "run_111111111111";
+  const items = Array.from({ length: 125 }, (_, i) => {
+    const s = show("ctx_" + i.toString(16).padStart(12, "0"));
+    Object.assign(s.dispatch, {
+      runId: i % 2 ? other : runId,
+      dispatchedAt: new Date(now - 5000).toISOString(),
+      completedAt: new Date(now).toISOString(),
+    });
+    return s;
+  });
+  items[1].dispatch.creatorDispatchId = items[0].dispatch.id;
+  const lookup = async (_, signal, args) => {
+    calls.push(args);
+    if (args[0] === "worker-show")
+      return items.find((x) => x.dispatch.id === args.at(-1));
+    const start = args.includes("--cursor") ? Number(args.at(-1)) : 0;
+    const data = page(
+      items
+        .slice(start, start + 10)
+        .map((s) => ({ ...row(s), runId: s.dispatch.runId })),
+      start + 10 < items.length ? String(start + 10) : undefined,
+    );
+    if (bad && start) data.scope = { source: "bound", run: runId };
+    return data;
+  };
+  const c = collector(
+    {},
+    store,
+    () => ({ captureContent: "worker" }),
+    () => {},
+    () => {},
+    lookup,
+  );
+  t.after(async () => {
+    await c.stop();
+    store.db.close();
+  });
+  for (let i = 0; i < 16; i++) {
+    calls = [];
+    await c.wake();
+    assert(calls.length <= 32);
+    assert(
+      calls.every(
+        (a) =>
+          !a.includes("--run") && ["worker-list", "worker-show"].includes(a[0]),
+      ),
+    );
+    if (i === 0) assert(!store.dispatched(key(items[10].dispatch.id), runId));
+    bad = false;
+    now += 16000;
+  }
+  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs").get().n, 250);
+  const childId = items[1].dispatch.id;
+  assert.equal(
+    store.dispatched(key(childId), other).traceId,
+    key(childId).slice(0, 32),
+  );
+  assert.equal(store.dispatched(key(childId), runId), undefined);
+});
+
+test("SQLite dispatch UTC and ISO completion use one time base", () => {
+  const s = show();
+  s.dispatch.dispatchedAt = "2026-01-01 00:00:00";
+  const d = normalize(s, row(s), {});
+  assert.equal(d.end - d.start, 2000);
+});
+
+test("unavailable and denied launchers fail closed for discovery and keep the pane listener", async (t) => {
+  const old = process.env.HOME;
+  const home = (process.env.HOME = mkdtempSync(join(tmpdir(), "unavailable-")));
+  const dir = join(home, ".config/orca-otel-plugin");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const logs = [];
+  let emit;
+  const host = {
+    events: {
+      on(_, fn) {
+        emit = fn;
+        return { dispose() {} };
+      },
+    },
+    log: (s) => logs.push(s),
+  };
+  const cli = join(home, process.platform === "darwin" ? "orca" : "orca-ide");
+  const config = {
+    enabled: true,
+    endpoint: "http://127.0.0.1:1",
+    workers: { runId, cli },
+  };
+  writeFileSync(join(dir, "gtrace.json"), JSON.stringify(config));
+  t.after(async () => {
+    await deactivate();
+    process.env.HOME = old;
+    rmSync(home, { recursive: true, force: true });
+  });
+  for (const mode of [0o600, 0o700]) {
+    writeFileSync(cli, "#!/bin/sh\necho PRIVATE >&2\nexit 1\n", { mode });
+    activate(host);
+    await until(() =>
+      logs.some((m) =>
+        m.includes(
+          mode === 0o600
+            ? "trusted local IDE CLI not found"
+            : "check runtime and permissions",
+        ),
+      ),
+    );
+    for (const state of ["working", "done"]) {
+      const at = state === "working" ? 1 : 2;
+      emit({
+        state,
+        paneKey: "pane" + mode,
+        receivedAt: at,
+        mainAgent: { state, stateStartedAt: at, outcome: "success" },
+      });
+    }
+    await until(() =>
+      logs.some((s) => s.includes("activity=") && s.includes("metrics failed")),
+    );
+    assert.equal(
+      logs.filter((s) => s.includes("Worker discovery unavailable")).length,
+      1,
+    );
+    assert.doesNotMatch(logs.join(" "), /PRIVATE|run_aaaa/);
+    await deactivate();
+    logs.length = 0;
+    rmSync(cli);
+  }
 });

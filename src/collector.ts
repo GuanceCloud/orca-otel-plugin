@@ -1,58 +1,16 @@
-import { homedir } from "node:os";
-import { realpathSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { query, reason, Unavailable } from "./launcher.ts";
 import {
   key,
   content,
   normalize,
   terminal,
   validDispatch,
+  validRun,
   type Workers,
   type Row,
 } from "./dispatch.ts";
 import type { Store } from "./store.ts";
 import type { Config } from "./config.ts";
-
-// No inherited session, pairing, node, shell initialization or remote selection.
-async function query(w: Workers, signal: AbortSignal, args: string[]) {
-  const { execFile } = await import("node:child_process");
-  const file = realpathSync(w.cli);
-  const stat = statSync(file);
-  if (
-    basename(file) !== (process.platform === "darwin" ? "orca" : "orca-ide") ||
-    !stat.isFile() ||
-    stat.mode & 0o022 ||
-    (stat.uid !== 0 && stat.uid !== process.getuid?.())
-  )
-    throw Error();
-  const env: NodeJS.ProcessEnv = { HOME: homedir(), PATH: "/usr/bin:/bin" };
-  for (const k of [
-    "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "XDG_DATA_HOME",
-    "TMPDIR",
-  ])
-    if (process.env[k]) env[k] = process.env[k];
-  const output = await new Promise<string>((resolve, reject) => {
-    execFile(
-      file,
-      ["orchestration", ...args, "--environment", "local", "--full", "--json"],
-      {
-        cwd: homedir(),
-        env,
-        timeout: 4000,
-        maxBuffer: 4 * 1024 * 1024,
-        signal,
-        killSignal: "SIGKILL",
-        shell: false,
-      },
-      (err, stdout) => (err ? reject(Error()) : resolve(stdout)),
-    );
-  });
-  const data = JSON.parse(output);
-  if (data?.ok !== true || !data.result) throw Error();
-  return data.result as Row;
-}
 
 export function collector(
   w: Workers,
@@ -65,7 +23,9 @@ export function collector(
   let cursor: string | undefined, pending: Promise<void> | undefined;
   // Only identifiers survive a scan. Overflow is rediscovered by history.
   const revisit = new Map<string, Row>();
+  const historical = new Set<string>();
   const waiting = new Set<string>();
+  let verified = false;
   let due = 0,
     closed = false,
     controller: AbortController | undefined;
@@ -75,27 +35,26 @@ export function collector(
       if (!active()) throw Error();
       return lookup(w, signal, args);
     };
-    const run = ["--run", w.runId];
+    const since = store.discoveryStart();
     let tasks: Row[] = [],
       messages: Row[] = [],
       records: "unread" | "ready" | "failed" = "unread";
     async function page(after?: string) {
       const result = await read(
         "worker-list",
-        ...run,
         "--limit",
         "10",
         ...(after ? ["--cursor", after] : []),
       );
       const rows = result.workers;
       if (
-        result.scope?.source !== "flag" ||
-        result.scope.run !== w.runId ||
+        result.scope?.source !== "all" ||
+        result.scope.run != null ||
         !Array.isArray(rows) ||
         rows.length > 10 ||
         typeof result.page?.hasMore !== "boolean"
       )
-        throw Error();
+        throw new Unavailable("expected all local Runs and a valid page");
       const next = result.page.hasMore ? result.page.nextCursor : undefined;
       if (
         result.page.hasMore &&
@@ -104,7 +63,9 @@ export function collector(
           next === after)
       )
         throw Error();
-      report("Worker discovery: local scope verified", "INFO");
+      if (!verified)
+        report("Worker discovery: all local Runs verified", "INFO");
+      verified = true;
       return { rows, next };
     }
     const head = await page();
@@ -112,15 +73,16 @@ export function collector(
     function add(rows: Row[]) {
       for (const row of rows) {
         if (
-          row?.runId !== w.runId ||
+          row?.workerState === "unsupervised" ||
+          !validRun(row?.runId) ||
           !validDispatch(row.dispatchId) ||
           typeof row.taskId !== "string" ||
           !/^task_[a-f0-9]{12}$/.test(row.taskId) ||
-          candidates.has(row.dispatchId)
+          candidates.has(row.runId + ":" + row.dispatchId)
         )
           continue;
-        candidates.set(row.dispatchId, {
-          runId: w.runId,
+        candidates.set(row.runId + ":" + row.dispatchId, {
+          runId: row.runId,
           taskId: row.taskId,
           dispatchId: row.dispatchId,
           dispatchStatus: row.dispatchStatus,
@@ -145,10 +107,16 @@ export function collector(
       revisit.delete(id);
       if (!candidates.has(id)) candidates.set(id, row);
     }
-    for (const [id, row] of candidates) {
+    for (const [token, row] of candidates) {
+      const { dispatchId: id, runId } = row;
       if (!active()) return;
-      revisit.delete(id);
-      if (store.dispatched(key(id))) continue;
+      revisit.delete(token);
+      if (historical.has(token)) continue;
+      if (store.dispatched(key(id), runId)) {
+        // Rediscover a v0.1.2 queue even after its legacy settings were removed.
+        store.register(runId);
+        continue;
+      }
       try {
         if (row.dispatchStatus !== undefined && !terminal(row.dispatchStatus))
           continue;
@@ -161,6 +129,12 @@ export function collector(
           report("Worker skipped: inconsistent dispatch");
           continue;
         }
+        if (d.end < since) {
+          if (historical.size >= 4096)
+            historical.delete(historical.values().next().value!);
+          historical.add(token);
+          continue;
+        }
         const c = active();
         if (!c) return;
         const creator = show.dispatch.creatorDispatchId;
@@ -170,24 +144,33 @@ export function collector(
           validDispatch(creator) &&
           creator !== row.dispatchId
         ) {
-          const parent = store.dispatched(key(creator));
+          const parent = store.dispatched(key(creator), runId);
           if (parent) {
             d.worker.traceId = parent.traceId;
             d.worker.parentSpanId = parent.spanId;
-          } else if (recent || (!waiting.has(d.pane) && waiting.size < 1024)) {
-            if (waiting.size < 1024) waiting.add(d.pane);
+          } else if (recent || (!waiting.has(token) && waiting.size < 1024)) {
+            if (waiting.size < 1024) waiting.add(token);
             continue;
           } else report("Worker root: creator unavailable");
         }
-        if (c.captureContent === "worker") {
+        if (w.runId === runId && c.captureContent === "worker") {
+          const run = ["--run", runId];
           if (records === "unread") {
             try {
               const snapshot = await read("task-list", ...run);
-              if (snapshot.runId !== w.runId || !Array.isArray(snapshot.tasks))
+              if (
+                snapshot.runId !== w.runId ||
+                !Array.isArray(snapshot.tasks) ||
+                snapshot.tasks.some((t: Row) => t?.run_id !== runId)
+              )
                 throw Error();
               tasks = snapshot.tasks;
               const inbox = await read("inbox", ...run, "--limit", "100");
-              if (!Array.isArray(inbox.messages)) throw Error();
+              if (
+                !Array.isArray(inbox.messages) ||
+                inbox.messages.some((m: Row) => m?.run_id !== runId)
+              )
+                throw Error();
               messages = inbox.messages;
               records = "ready";
             } catch {
@@ -213,15 +196,20 @@ export function collector(
           Object.assign(d.worker, fields);
         }
         if (!active()) return;
-        waiting.delete(d.pane);
-        store.enqueue(d);
+        waiting.delete(token);
+        store.enqueue(d, runId);
         flush();
       } catch {
         report("Worker skipped: local lookup or storage failed");
       } finally {
-        if (active() && revisit.size < 1024 && !store.dispatched(key(id)))
-          revisit.set(id, {
-            runId: w.runId,
+        if (
+          active() &&
+          revisit.size < 1024 &&
+          !historical.has(token) &&
+          !store.dispatched(key(id), runId)
+        )
+          revisit.set(token, {
+            runId,
             dispatchId: id,
             taskId: row.taskId,
           });
@@ -240,11 +228,9 @@ export function collector(
     if (pending || Date.now() < due - (event ? 12000 : 0)) return;
     controller = new AbortController();
     pending = scan(controller.signal)
-      .catch(() => {
-        if (!closed)
-          report(
-            "Worker discovery unavailable: check local CLI, access and scope",
-          );
+      .catch((error) => {
+        verified = false;
+        if (!closed) report("Worker discovery unavailable: " + reason(error));
       })
       .finally(() => {
         pending = undefined;

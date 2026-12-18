@@ -202,6 +202,7 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
     assert.equal(Number(point.count), 1);
     assert.equal(Number(point.bucketCounts[1]), 1);
     assert.deepEqual(attributes(point.attributes), {
+      "orca.scope": "pane_activity",
       final_status: i === 2 ? "cancelled" : "completed",
       status: i ? "error" : "completed",
     });

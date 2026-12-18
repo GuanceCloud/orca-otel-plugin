@@ -12,16 +12,13 @@ import { Store, maxRetries } from "./store.ts";
 
 // Do not send retained jobs through a freshly provisioned configuration.
 function queueScope(c: Config) {
-  const base = hash(
+  return hash(
     "queue",
     c.queueId ?? "manual",
     url(c, "traces").href,
     url(c, "metrics").href,
     Object.entries(c.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   );
-  return c.workers === undefined
-    ? base
-    : hash("worker", base, c.workers?.runId);
 }
 let stop: (() => Promise<void>) | undefined;
 export default function activate(orca: OrcaWorkerApi) {
@@ -32,14 +29,12 @@ export default function activate(orca: OrcaWorkerApi) {
   function authorized(c?: Config) {
     return c?.workers &&
       validWorkers(c.workers) &&
+      c.workers.runId &&
       c.captureContent === "worker"
-      ? queueScope(c)
+      ? hash("worker", queueScope(c), c.workers.runId)
       : undefined;
   }
-  if (
-    !initial ||
-    (initial.workers !== undefined && !validWorkers(initial.workers))
-  ) {
+  if (!initial) {
     if (existsSync(file)) {
       try {
         const stale = new Store(file, "");
@@ -52,11 +47,7 @@ export default function activate(orca: OrcaWorkerApi) {
         return log.report("Startup: storage unavailable", "ERROR");
       }
     }
-    return log.report(
-      initial
-        ? "Startup: invalid local worker settings"
-        : "Startup: configuration unavailable or disabled",
-    );
+    return log.report("Startup: configuration unavailable or disabled");
   }
   const policy = (c: Config) =>
     JSON.stringify([c.workers, c.workers && c.captureContent]);
@@ -100,6 +91,12 @@ export default function activate(orca: OrcaWorkerApi) {
   try {
     store = new Store(file, scope);
     store.stripContent(allowed);
+    if (
+      initial.workers &&
+      validWorkers(initial.workers) &&
+      initial.workers.runId
+    )
+      store.register(initial.workers.runId);
   } catch {
     return log.report("Startup: storage unavailable", "ERROR");
   }
@@ -152,12 +149,19 @@ export default function activate(orca: OrcaWorkerApi) {
         pending = undefined;
       });
   }
-  const workers =
-    initial.workers &&
-    collector(initial.workers, store, current, log.report, flush);
+  const settings = initial.workers ?? {};
+  if (!validWorkers(settings))
+    log.report("Invalid legacy Worker settings: ignoring overrides");
+  const workers = collector(
+    validWorkers(settings) ? settings : {},
+    store,
+    current,
+    log.report,
+    flush,
+  );
   const sub = orca.events.on("agent.status.changed", (event) => {
     try {
-      if (workers) return void workers.wake(true);
+      workers.wake(true);
       if (closed || !current()) return;
       const e = sanitize(event);
       if (!e) return;
@@ -180,10 +184,10 @@ export default function activate(orca: OrcaWorkerApi) {
     }
   });
   const timer = setInterval(() => {
-    workers?.wake();
+    workers.wake();
     flush();
   }, 2000);
-  workers?.wake();
+  workers.wake();
   timer.unref();
   flush();
   stop = async () => {
@@ -191,7 +195,7 @@ export default function activate(orca: OrcaWorkerApi) {
     closed = true;
     sub.dispose();
     clearInterval(timer);
-    await workers?.stop();
+    await workers.stop();
     await pending;
     log.summary(Infinity);
     store.db.close();
