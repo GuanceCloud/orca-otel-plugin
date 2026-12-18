@@ -273,7 +273,7 @@ bash install-release.sh latest --tag env=prod --tag agent_name=orca
 
 Orca manages the installed copy and registry. The installer refuses ambiguous
 or development entries. Uninstalling with or without `--purge` removes staged `source-<hash>` directories
-under `~/.config/orca-otel-plugin/`, even if the plugin is already absent.
+and the installed `bin/` coordinator entrypoint under `~/.config/orca-otel-plugin/`, even if the plugin is already absent.
 `--purge` also deletes `launcher-path`, `gtrace.json`, `activity.sqlite` and its `-wal`, `-shm`
 and `-journal` files. Other files and downloaded assets remain.
 
@@ -439,6 +439,56 @@ Filter on `orca.layer=orchestration` and `agent_runtime=orca`. The `invoke_agent
 | absent, unconfirmed, superseded | omitted      | omitted     | omitted       |
 
 Failures and cancellations carry bounded `error.type` values. Waiting and blocked time is included. Missing starts, stale events and unconfirmed finishes can cause undercounting. Missed transitions can merge activity on a reused pane. See [evidence and limitations](docs/product-research.md).
+
+## Coordinator dispatch telemetry
+
+The installer also places a local coordinator entrypoint at
+`~/.config/orca-otel-plugin/bin/orca-otel` (`%USERPROFILE%\.config\orca-otel-plugin\bin\orca-otel.cmd`
+on Windows) without modifying your shell profile, Orca binaries, or host
+settings. It integrates directly into coordinator workflows without requiring
+manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by hand.
+
+### Workflow
+
+1. Open an explicit coordinator operation root:
+
+   ```bash
+   ~/.config/orca-otel-plugin/bin/orca-otel op-start --json
+   ```
+
+2. Start one or more supervised workers using the same flags as `orca orchestration worker-start`:
+
+   ```bash
+   ~/.config/orca-otel-plugin/bin/orca-otel worker-start --environment local --spec "Task brief" --worktree current --agent codex --json
+   ```
+
+   Only a successful `worker-start` receipt binds the child dispatch (`runId`, `taskId`, `dispatchId`) to the open coordinator operation, using the coordinator-measured dispatch start timestamp.
+
+3. Settle each worker on `worker_done` or explicit termination:
+   - Wrapper paths (no manual ID copying):
+     - `orca-otel check ...` settles `worker_done` and terminal `escalation` (`stopReason`) messages returned by Orca.
+     - `orca-otel worker-stop --dispatch <id> ...` and `orca-otel worker-abandon --dispatch <id> ...` settle confirmed explicit terminations.
+   - Chat-wake paths:
+     - `orca-otel worker-settle --run <runId> --task <taskId> --dispatch <dispatchId> --outcome succeeded|failed|cancelled|stopped|abandoned|exited|lost [--at <ms>]`
+     - `orca-otel worker-settle --receipt <path|->`
+     - `orca-otel worker-settle --dispatch <dispatchId> --from-show` (fetches `worker-show` for that single dispatch and runs the same strict ownership check)
+
+   Each settlement verifies that hashed `runId`, `taskId`, `dispatchId` (and optional `--op`) match the bound `worker-start` record and that `settledAt > dispatchedAt`. It enqueues both signals in `activity.sqlite` and flushes OTLP immediately without waiting for the next pane activation.
+
+4. Close the coordinator operation root and flush immediately:
+
+   ```bash
+   ~/.config/orca-otel-plugin/bin/orca-otel op-end --json
+   ```
+
+   Use `orca-otel flush --json` to retry any queued jobs when the background plugin worker is idle. When `gtrace.json` is absent or `enabled` is not `true`, wrapper commands pass straight through to `orca orchestration` without creating `activity.sqlite` or blocking execution.
+
+### Semantics and privacy
+
+- **Coordinator root (`orca.scope=coordinator_operation`)**: independent `invoke_agent` root span and `gen_ai.workflow.duration` DELTA histogram in seconds, carrying `orca.operation.id`, `orca.outcome`, `status`, and `final_status`.
+- **Child dispatch (`orca.scope=worker_dispatch`)**: child `invoke_agent` span parented to its `coordinator_operation` (`traceId` shared, `parentSpanId` set) and `gen_ai.workflow.duration` DELTA histogram with `orca.scope=worker_dispatch`. Carries `orca.timing.basis=dispatch_to_settlement` and `orca.settlement.source` (`worker_done`, `worker_stop`, `worker_abandon`, or `escalation`), plus hashed `orca.operation.id`, `orca.run.id`, `orca.task.id`, and `orca.dispatch.id`.
+- **Timing boundary**: represents coordinator dispatch-to-settlement wall time, not internal agent/model execution time. Errors use bounded `error.type=orca.<reason>` values.
+- **No content or plaintext identifiers**: task specs, reply bodies, commands, environment variables, credentials, and raw `runId`, `taskId`, `dispatchId`, or session identifiers are never persisted to SQLite, logged, or exported. All coordinator correlation IDs are SHA-256 hashed at the boundary and scoped by `queueId`, endpoint, and headers.
 
 ## Development
 

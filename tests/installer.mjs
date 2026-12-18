@@ -237,6 +237,12 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   }
   const installed = await run("/agent_plugins/", ...flags, ...approve);
   assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.3-rc\.1\./);
+  const coordBin = join(home, ".config/orca-otel-plugin/bin/orca-otel");
+  assert(existsSync(coordBin));
+  const coordStatus = JSON.parse(
+    (await exec(coordBin, ["status", "--json"], { env })).stdout,
+  );
+  assert.equal(coordStatus.enabled, true);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(config().headers["X-Token"], "synthetic");
   assert.equal(config().resourceAttributes.env, "qa");
@@ -345,10 +351,13 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   assert(config().queueId);
   const removed = await run(null, "latest", "--uninstall");
   assert.equal(removed.stdout.trim(), "Removed Orca Telemetry");
+  assert(!existsSync(coordBin));
   assert(existsSync(file));
   rmSync(file);
   await run(null, ...flags, ...approve);
+  assert(existsSync(coordBin));
   assert.notEqual(config().queueId, before.queueId);
   await run(null, "latest", "--uninstall", "--purge");
+  assert(!existsSync(coordBin));
   assert(!existsSync(file));
 });

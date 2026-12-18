@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
+import { hash } from "./activity.ts";
 
 export const root = () => join(homedir(), ".config", "orca-otel-plugin");
 export type Config = {
@@ -92,4 +93,15 @@ export function resource(c: Pick<Config, "resourceAttributes"> = {}) {
     "gen_ai.agent.name": tags.agent_name ?? "orca",
     "orca.layer": "orchestration",
   };
+}
+
+// Do not send retained jobs through a freshly provisioned configuration.
+export function queueScope(c: Config) {
+  return hash(
+    "queue",
+    c.queueId ?? "manual",
+    url(c, "traces").href,
+    url(c, "metrics").href,
+    Object.entries(c.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  );
 }

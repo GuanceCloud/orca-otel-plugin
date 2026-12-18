@@ -8,6 +8,7 @@ import { parseArgs } from "node:util";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  chmodSync,
   cpSync,
   readdirSync,
   mkdirSync,
@@ -220,7 +221,7 @@ function install() {
         rmSync(join(root, name), { force: true });
     if (existsSync(root))
       for (const dir of readdirSync(root)) {
-        if (/^source-[a-f0-9]{64}$/.test(dir))
+        if (/^source-[a-f0-9]{64}$/.test(dir) || dir === "bin")
           rmSync(join(root, dir), { recursive: true, force: true });
       }
     console.log("Removed " + displayName);
@@ -318,12 +319,55 @@ function install() {
     }
     host("restart", key);
   }
+  const scriptsDir = fileURLToPath(new URL(".", import.meta.url));
+  const cliScript = join(scriptsDir, "orca-otel.mjs");
+  const cliHelper = join(scriptsDir, "cli.mjs");
+  const pluginSrc = join(plugin, "src");
+  let entrypoint;
+  if (existsSync(cliScript) && existsSync(cliHelper) && existsSync(pluginSrc)) {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const binDir = join(root, "bin");
+    const staging = join(root, "bin-" + randomUUID());
+    const backup = join(root, "bin-old-" + randomUUID());
+    try {
+      mkdirSync(staging, { recursive: true, mode: 0o700 });
+      cpSync(cliScript, join(staging, "orca-otel.mjs"));
+      chmodSync(join(staging, "orca-otel.mjs"), 0o600);
+      cpSync(cliHelper, join(staging, "cli.mjs"));
+      chmodSync(join(staging, "cli.mjs"), 0o600);
+      cpSync(pluginSrc, join(staging, "src"), { recursive: true });
+      if (process.platform === "win32") {
+        entrypoint = join(binDir, "orca-otel.cmd");
+        writeFileSync(
+          join(staging, "orca-otel.cmd"),
+          '@echo off\r\nnode "%~dp0orca-otel.mjs" %*\r\nexit /b %ERRORLEVEL%\r\n',
+          { mode: 0o600 },
+        );
+      } else {
+        entrypoint = join(binDir, "orca-otel");
+        const wrapper = join(staging, "orca-otel");
+        writeFileSync(
+          wrapper,
+          '#!/usr/bin/env node\nimport "./orca-otel.mjs";\n',
+          { mode: 0o700 },
+        );
+        chmodSync(wrapper, 0o700);
+      }
+      if (existsSync(binDir)) renameSync(binDir, backup);
+      renameSync(staging, binDir);
+      rmSync(backup, { recursive: true, force: true });
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+      if (existsSync(backup) && !existsSync(binDir)) renameSync(backup, binDir);
+    }
+  }
   console.log(
     "Installed " +
       displayName +
       " " +
       result.version +
-      ". Verify with the selected Orca IDE CLI using plugin list --json",
+      ". Verify with the selected Orca IDE CLI using plugin list --json" +
+      (entrypoint ? "\nCoordinator entrypoint: " + entrypoint : ""),
   );
 }
 try {

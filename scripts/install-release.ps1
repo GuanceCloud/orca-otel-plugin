@@ -46,7 +46,7 @@ function extract(archive) {
     if (h[156] === 53 && !length &&
         ["", "plugin/", "plugin/src/", "scripts/"].includes(path)) continue;
     if (![0, 48].includes(h[156]) || offset + length > tar.length ||
-        !/^(README\.md|scripts\/(install|cli)\.mjs|plugin\/(orca-plugin\.json|src\/[a-z][a-z0-9-]*\.ts))$/.test(path) ||
+        !/^(README\.md|scripts\/(install|cli|orca-otel)\.mjs|plugin\/(orca-plugin\.json|src\/[a-z][a-z0-9-]*\.ts))$/.test(path) ||
         /\/(con|prn|aux|nul|com\d|lpt\d)\./i.test(path)) throw Error();
     const file = join(root, path);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -55,7 +55,7 @@ function extract(archive) {
     offset += Math.ceil(length / 512) * 512;
   }
   if (offset + 1024 > tar.length || tar.subarray(offset).some(Boolean) ||
-      !["scripts/install.mjs", "scripts/cli.mjs", "plugin/orca-plugin.json", "plugin/src/main.ts"]
+      !["scripts/install.mjs", "scripts/cli.mjs", "scripts/orca-otel.mjs", "plugin/orca-plugin.json", "plugin/src/main.ts"]
         .every(file => seen.has(file))) throw Error();
   return root;
 }

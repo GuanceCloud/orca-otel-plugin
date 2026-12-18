@@ -3,22 +3,12 @@ import { hooks } from "./hooks.ts";
 import { resolver } from "./source.ts";
 import type { OrcaWorkerApi } from "orca/worker";
 import { join } from "node:path";
-import { hash, sanitize } from "./activity.ts";
-import { root, readConfig, url, type Config } from "./config.ts";
-import { encode, send } from "./export.ts";
+import { sanitize } from "./activity.ts";
+import { queueScope, root, readConfig } from "./config.ts";
+import { drainQueue } from "./export.ts";
 import { diagnostics } from "./diagnostics.ts";
-import { Store, maxRetries } from "./store.ts";
+import { Store } from "./store.ts";
 
-// Do not send retained jobs through a freshly provisioned configuration.
-function queueScope(c: Config) {
-  return hash(
-    "queue",
-    c.queueId ?? "manual",
-    url(c, "traces").href,
-    url(c, "metrics").href,
-    Object.entries(c.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-  );
-}
 let stop: (() => Promise<void>) | undefined;
 export default function activate(orca: OrcaWorkerApi) {
   const initial = readConfig();
@@ -99,32 +89,18 @@ export default function activate(orca: OrcaWorkerApi) {
   let pending: Promise<void> | undefined;
   let pruneAt = Date.now() + 3600000;
   async function drain() {
-    for (let i = 0; i < 32 && !closed; i++) {
-      const c = current();
-      if (!c) return;
-      if (Date.now() > pruneAt) {
-        store.prune();
-        pruneAt = Date.now() + 3600000;
-      }
-      const job = store.claim();
-      if (!job) return;
-      // Older workers could retry indefinitely. Retire only the leased row.
-      if (job.tries > maxRetries) {
-        log.delivery(job, { kind: "legacy_limit" }, store.finish(job, false));
-        continue;
-      }
-      let result;
-      try {
-        result = await send(job.signal, encode(job, c)[job.signal], c);
-      } catch {
-        result = { kind: "encoding" } as const;
-      }
-      const terminal =
-        result.kind === "accepted" ||
-        result.kind === "warning" ||
-        result.kind === "rejected";
-      log.delivery(job, result, store.finish(job, terminal));
-    }
+    await drainQueue(store, current, {
+      shouldStop: () => closed,
+      onPrune() {
+        if (Date.now() > pruneAt) {
+          store.prune();
+          pruneAt = Date.now() + 3600000;
+        }
+      },
+      onDelivery(job, result, delay) {
+        log.delivery(job, result, delay);
+      },
+    });
   }
   function flush() {
     log.summary();

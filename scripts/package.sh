@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/$name/plugin/src" "$tmp/$name/scripts" dist
 cp src/*.ts "$tmp/$name/plugin/src/"
 cp orca-plugin.json "$tmp/$name/plugin/"
-cp scripts/cli.mjs scripts/install.mjs "$tmp/$name/scripts/"
+cp scripts/cli.mjs scripts/install.mjs scripts/orca-otel.mjs "$tmp/$name/scripts/"
 cp README.md "$tmp/$name/"
 cp scripts/install-release.sh dist/install-release.sh
 cp scripts/install.sh dist/install.sh
