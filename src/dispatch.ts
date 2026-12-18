@@ -180,10 +180,58 @@ export function terminal(status: unknown): Outcome | undefined {
   if (status === "failed") return "failure";
   if (status === "cancelled" || status === "canceled") return "cancellation";
 }
+// worker-show can settle a transition or contact a federated server. A
+// projection without a resource can default to "local" even for a remote
+// assignment, so require matching local custody before querying any details.
+export function localSettlement(row: Row) {
+  const p = row?.projection;
+  if (
+    !validRun(row?.runId) ||
+    !validDispatch(row.dispatchId) ||
+    typeof row.taskId !== "string" ||
+    !/^task_[a-f0-9]{12}$/.test(row.taskId) ||
+    !terminal(row.dispatchStatus) ||
+    !["succeeded", "failed", "stopped", "abandoned"].includes(
+      row.workerState,
+    ) ||
+    row.coordinatedFrom !== null ||
+    row.server != null ||
+    (row.hostScope != null && row.hostScope.kind !== "local") ||
+    !["released", "retained", "reclaimable"].includes(row.terminalState) ||
+    row.resource?.ownerDispatchId !== row.dispatchId ||
+    p?.role !== "worker" ||
+    p.id !== row.dispatchId ||
+    p.dispatchId !== row.dispatchId ||
+    p.runId !== row.runId ||
+    p.taskId !== row.taskId ||
+    p.host?.kind !== "local" ||
+    p.host.id !== "local" ||
+    !["owned", "released", "user_owned"].includes(p.resource?.state) ||
+    p.stage?.worker !== row.workerState ||
+    p.stage.dispatch !== row.dispatchStatus ||
+    !["done", "unknown"].includes(p.stage.activity) ||
+    !["succeeded", "failed", "stopped"].includes(p.outcome) ||
+    (row.dispatchStatus === "completed") !==
+      (row.workerState === "succeeded") ||
+    (row.dispatchStatus === "completed") !== (p.outcome === "succeeded")
+  )
+    return;
+  return {
+    runId: row.runId,
+    taskId: row.taskId,
+    dispatchId: row.dispatchId,
+    dispatchStatus: row.dispatchStatus,
+    workerState: row.workerState,
+  };
+}
+
 export function verified(show: Row, id: string, run: string) {
   const d = show?.dispatch;
   if (
     !validDispatch(id) ||
+    show.server != null ||
+    show.coordinatedFrom !== null ||
+    show.worker?.startOptions?.on != null ||
     d?.id !== id ||
     d.runId !== run ||
     d.hostScope?.kind !== "local" ||
@@ -215,6 +263,7 @@ export function normalize(
     !d ||
     row.runId !== d.runId ||
     row.taskId !== d.taskId ||
+    row.workerState !== show.worker.state ||
     row.dispatchStatus !== d.status
   )
     return;

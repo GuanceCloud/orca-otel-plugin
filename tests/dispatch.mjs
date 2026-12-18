@@ -43,6 +43,7 @@ const context = {
 const w = { runId, cli: "/usr/bin/orca-ide", contexts: [context] };
 function show(i = id, status = "completed") {
   return {
+    coordinatedFrom: null,
     dispatch: {
       id: i,
       taskId,
@@ -54,6 +55,14 @@ function show(i = id, status = "completed") {
       completedAt: "2026-01-01T00:00:02Z",
     },
     worker: {
+      state:
+        status === "completed"
+          ? "succeeded"
+          : status === "failed"
+            ? "failed"
+            : status === "cancelled"
+              ? "stopped"
+              : "ready",
       dispatchId: i,
       startOptions: {
         launch: {
@@ -64,12 +73,26 @@ function show(i = id, status = "completed") {
     },
   };
 }
-const row = (s) => ({
-  dispatchId: s.dispatch.id,
-  runId,
-  taskId,
-  dispatchStatus: s.dispatch.status,
-});
+const row = ({ dispatch: d, worker: w }) => {
+  const ids = { dispatchId: d.id, taskId: d.taskId, runId: d.runId };
+  return {
+    ...ids,
+    dispatchStatus: d.status,
+    workerState: w.state,
+    coordinatedFrom: null,
+    terminalState: "released",
+    resource: { ownerDispatchId: d.id },
+    projection: {
+      ...ids,
+      id: d.id,
+      role: "worker",
+      host: { kind: "local", id: "local" },
+      stage: { worker: w.state, dispatch: d.status, activity: "unknown" },
+      resource: { state: "released" },
+      outcome: w.state,
+    },
+  };
+};
 const body = "answer secret=PRIVATE",
   outcome = "succeeded";
 const result = {
@@ -655,9 +678,10 @@ test("fresh head, changed status and late report progress independently of snaps
         throw Error();
       }
       const rows = cursor ? snapshots.get(cursor) : items.map(row);
-      const next = rows.length > 10 ? "cursor" + snapshots.size : undefined;
-      if (next) snapshots.set(next, rows.slice(10));
-      return page(rows.slice(0, 10), next);
+      const limit = Number(args[args.indexOf("--limit") + 1]);
+      const next = rows.length > limit ? "cursor" + snapshots.size : undefined;
+      if (next) snapshots.set(next, rows.slice(limit));
+      return page(rows.slice(0, limit), next);
     }
     if (cmd === "worker-show")
       return items.find((x) => x.dispatch.id === args.at(-1));
@@ -885,13 +909,15 @@ test("unconfigured discovery shares idle and startup recovery with panes without
   items[1].dispatch.runId = other;
   const update = () =>
     writeFileSync(join(home, "items"), JSON.stringify(items));
-  const complete = (s) =>
+  const complete = (s) => {
+    s.worker.state = "succeeded";
     Object.assign(s.dispatch, {
       status: "completed",
       dispatchedAt: new Date(now - 120000).toISOString(),
       completedAt: new Date(now).toISOString(),
       progressNote: "PRIVATE",
     });
+  };
   update();
   const calls = () => readFileSync(join(home, "calls"), "utf8");
   writeFileSync(join(home, "calls"), "");
@@ -902,7 +928,7 @@ const fs=require("fs"),args=process.argv.slice(2),cmd=args[1];
 const items=JSON.parse(fs.readFileSync("items"));
 fs.appendFileSync("calls",cmd+"\\n");
 if(args.includes("--run")||args[args.indexOf("--environment")+1]!=="local")process.exit(2);
-const result=cmd==="worker-list"?{scope:{source:"all"},page:{hasMore:false},workers:items.map(({dispatch:d})=>({runId:d.runId,dispatchStatus:d.status,dispatchId:d.id,taskId:d.taskId}))}:cmd==="worker-show"?items.find(x=>x.dispatch.id===args[args.indexOf("--dispatch")+1]):null;
+const result=cmd==="worker-list"?{scope:{source:"all"},page:{hasMore:false},workers:items.map(${row.toString()})}:cmd==="worker-show"?items.find(x=>x.dispatch.id===args[args.indexOf("--dispatch")+1]):null;
 console.log(JSON.stringify({ok:true,result}));`,
     { mode: 0o700 },
   );
@@ -934,7 +960,7 @@ console.log(JSON.stringify({ok:true,result}));`,
   tick();
   await until(() => traces.length === 3 && metrics.length === 3);
   await deactivate();
-  now += 16000;
+  now += 360000; // Simulate host retirement and later event-driven reactivation.
   const late = show("ctx_111111111111");
   complete(late);
   late.dispatch.runId = "run_222222222222";
@@ -1123,4 +1149,198 @@ test("unavailable and denied launchers fail closed for discovery and keep the pa
     logs.length = 0;
     rmSync(cli);
   }
+});
+
+test("only fresh local supervised settlements can trigger dispatch-only reads", async (t) => {
+  const store = new Store(":memory:", "scope");
+  const settled = show();
+  let inventory = [],
+    calls = [],
+    details = settled;
+  const scan = scans(t, store, async (_, signal, args) => {
+    if (args[0] === "worker-list") return page(inventory);
+    calls.push(args);
+    if (args[0] === "worker-show") return details;
+    if (args[0] === "task-list") return { runId, tasks: [task] };
+    return { messages: [message] };
+  });
+  // Neither an active row nor its disappearance authorizes a later probe.
+  for (const unsafe of [
+    ...[
+      "ready",
+      "starting",
+      "stopping",
+      "stop_unknown",
+      "unsupervised",
+      "unknown",
+      undefined,
+    ].map((workerState) => (r) => {
+      r.workerState = r.projection.stage.worker = workerState;
+    }),
+    ...["dispatched", "active", "unknown", undefined].map((status) => (r) => {
+      r.dispatchStatus = r.projection.stage.dispatch = status;
+    }),
+    (r) => {
+      r.server = {};
+    },
+    (r) => {
+      r.coordinatedFrom = "peer";
+    },
+    (r) => {
+      r.hostScope = { kind: "remote" };
+    },
+    (r) => {
+      delete r.projection;
+    },
+    (r) => {
+      delete r.projection.host;
+    },
+    (r) => {
+      r.projection.host.kind = "remote";
+    },
+    (r) => {
+      r.projection.host.id = "peer";
+    },
+    (r) => {
+      r.projection.stage.worker = "stopping";
+    },
+    (r) => {
+      r.projection.stage.activity = "working";
+    },
+    (r) => {
+      r.projection.outcome = "in_progress";
+    },
+    (r) => {
+      r.projection.taskId = "task_111111111111";
+    },
+    (r) => {
+      r.terminalState = "release_pending";
+    },
+    (r) => {
+      r.terminalState = "active";
+    },
+    (r) => {
+      r.resource = null;
+    },
+    (r) => {
+      r.resource.ownerDispatchId = child;
+    },
+    (r) => {
+      r.projection.resource.state = "transferred";
+    },
+  ]) {
+    const candidate = row(settled);
+    unsafe(candidate);
+    inventory = [candidate];
+    await scan();
+    inventory = [];
+    await scan();
+    assert.deepEqual(calls, [], String(unsafe));
+  }
+  inventory = [row(settled), { ...row(settled), server: {} }];
+  await scan();
+  assert.deepEqual(calls, []);
+  // Even a previously eligible lookup that failed must not be retried by ID alone.
+  inventory = [row(settled)];
+  details = { ...settled, server: {} };
+  await scan();
+  assert.deepEqual(calls, [["worker-show", "--dispatch", id]]);
+  calls = [];
+  inventory = [];
+  await scan();
+  assert.deepEqual(calls, []);
+  inventory = [row(settled)];
+  details = settled;
+  await scan();
+  await scan();
+  assert.deepEqual(calls, [
+    ["worker-show", "--dispatch", id],
+    ["task-list", "--run", runId],
+    ["inbox", "--run", runId, "--limit", "100"],
+  ]);
+  assert.equal(store.db.prepare("SELECT count(*) n FROM jobs").get().n, 2);
+});
+
+test("implicit binding or partial host errors on either page invalidate the pass", async (t) => {
+  const store = new Store(":memory:", "scope");
+  let badPage = 0,
+    issue,
+    calls = [],
+    now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const logs = [];
+  const c = collector(
+    w,
+    store,
+    () => ({ captureContent: "worker" }),
+    (m) => logs.push(m),
+    () => {},
+    async (_, signal, args) => {
+      calls.push(args[0]);
+      const tail = args.includes("--cursor");
+      const result = page(
+        [row(show(tail ? child : id))],
+        tail ? undefined : "cursor",
+      );
+      if (Number(tail) === badPage) Object.assign(result, issue);
+      return result;
+    },
+  );
+  t.after(async () => {
+    await c.stop();
+    store.db.close();
+  });
+  for (badPage = 0; badPage < 2; badPage++) {
+    for (issue of [
+      { scope: { source: "bound", run: runId } },
+      { scope: { source: "flag", run: runId } },
+      { scope: { source: "all", run: runId } },
+      { partialHostErrors: [{ error: "PRIVATE" }] },
+    ]) {
+      calls = [];
+      now += 16000;
+      await c.wake();
+      assert.deepEqual(calls, Array(badPage + 1).fill("worker-list"));
+      assert.match(logs.at(-1), /coverage incomplete/);
+    }
+  }
+  assert.doesNotMatch(logs.join(" "), /PRIVATE|run_aaaa/);
+});
+
+test("a new Run appearing mid-snapshot cannot inherit text permission from the previous Run", async (t) => {
+  const store = new Store(":memory:", "scope");
+  const allowed = show(),
+    other = show(child);
+  other.dispatch.runId = "run_111111111111";
+  let fresh = false,
+    calls = [];
+  const scan = scans(t, store, async (_, signal, args) => {
+    if (args[0] === "worker-list") {
+      if (args.includes("--cursor")) {
+        fresh = true;
+        return page([row(allowed)]);
+      }
+      return fresh
+        ? page([row(other), row(allowed)])
+        : page([row(allowed)], "snapshot");
+    }
+    if (args[0] === "worker-show") return args.at(-1) === id ? allowed : other;
+    calls.push(args);
+    if (args[0] === "task-list") return { runId, tasks: [task] };
+    return { messages: [message] };
+  });
+  await scan();
+  assert(!store.dispatched(key(child), other.dispatch.runId));
+  await scan();
+  await scan(true);
+  assert.deepEqual(calls, [
+    ["task-list", "--run", runId],
+    ["inbox", "--run", runId, "--limit", "100"],
+  ]);
+  const traces = store.db
+    .prepare("SELECT dispatch FROM jobs WHERE signal='traces' ORDER BY rowid")
+    .all();
+  assert.equal(traces.length, 2);
+  assert.match(traces[0].dispatch, /request.*answer/);
+  assert.doesNotMatch(traces[1].dispatch, /request|answer|input|output/);
 });

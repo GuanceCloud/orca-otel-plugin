@@ -360,17 +360,42 @@ Set `enabled` to `false` to stop both sources. Only enable telemetry on a
 desktop where you may monitor all local Runs. Task and report text stay off
 by default.
 
-Orca starts the plugin on an agent status event. On activation the plugin
-records a start time per destination and queue. It checks current and older
-pages for dispatches completed from that point on, including dispatches
-already running at activation and completions missed during a restart.
-It skips earlier completions and context-only assignments. A desktop that
-never activates the plugin cannot run its timer.
+The first enabled activation on an agent status event records a time in
+`activity.sqlite` for this destination and queue. That time determines
+eligibility, even if the first CLI call fails.
+
+| When a dispatch completes | What happens |
+| --- | --- |
+| After installation but before first activation | Excluded as history. |
+| At or after activation, including work already running | Eligible after the list and details confirm settlement. |
+| During a paginated scan | A fresh head or a later history pass can pick it up. |
+| While the plugin is stopped | The next activation resumes from the saved time and skips recorded dispatches. |
+
+The event-only worker can be retired after roughly five idle minutes.
+Its timer runs only while loaded. Without a later event, recovery can be
+delayed indefinitely. The page cursor stays in memory. Restarts scan again
+from the head, so repeated short sessions can delay older entries.
 
 The plugin calls the local Desktop CLI with a clean environment and the
 host's profile path. It checks for `scope.source=all` on every inventory
-page and verifies each dispatch's local scope, Run, task and ID. On Unix it
-checks the bundled launcher, the installer’s saved path and standard locations for a trusted
+page. The active terminal can implicitly bind a Run even in a clean
+environment. A bound page, a conflicting Run or partial host errors stop
+the pass with a coverage warning. The next pass retries. The plugin avoids
+`run-list` because even its concise response includes Run objectives.
+
+Orca can forward `worker-show` to a server or settle a transitional worker.
+Before calling it, the plugin requires a current list row with matching
+local projection, resource owner, Run, task and dispatch IDs, settled
+Worker and dispatch states, and no remote coordinator. It skips transferred
+or missing resources because Orca can project a missing host as local.
+A released resource with matching ownership still qualifies. The plugin
+checks the detail response again. The two calls are not atomic, so the
+plugin cannot guarantee that host state stays unchanged between them.
+CLI responses can contain unrelated text. The plugin ignores those fields
+and never logs or persists the raw response.
+
+On Unix the plugin checks the bundled launcher, the installer's saved
+path and standard locations for a trusted
 `orca-ide` (Linux) or `orca` (macOS). It rejects writable-by-others launchers
 and the Linux screen reader. After a verified Unix install the installer
 saves a fallback path in the private `launcher-path` file. `--no-config`
@@ -396,7 +421,10 @@ duration histograms** by `orca.scope` before counting or summing. Use
 `worker_dispatch` for supervised work and `pane_activity` for pane occupancy.
 A Worker may occupy a pane across several status windows. Neither status
 events nor the read-only agent list provide a dispatch ID for an exact join.
-Never add these series to estimate total requests or total work.
+The plugin suppresses duplicate pane transitions by pane and timestamp
+and deduplicates dispatches by destination, Run and dispatch ID. When both
+sources observe a Worker, each keeps its own interval. Never add these
+series to estimate total requests or total work.
 
 At the receiver, filter `invoke_agent` by
 `orca.scope=worker_dispatch`, group by `orca.run.id`, then inspect
@@ -404,7 +432,7 @@ At the receiver, filter `invoke_agent` by
 The agent comes from the effective launch settings or is `unknown`.
 Follow-ups and retries carry the earlier dispatch fingerprint in
 `orca.follow_up_of` and `orca.retry_of_dispatch_id` when supplied.
-Each completed, failed or cancelled dispatch yields one duration histogram
+Each eligible completed, failed or cancelled dispatch yields one duration histogram
 point tagged `orca.scope=worker_dispatch`. The span and point measure
 `dispatchedAt` through `completedAt`, including startup and waiting.
 
@@ -475,11 +503,10 @@ after a bounded wait.
 
 Status events wake discovery. While active, the plugin also reconciles about
 15 seconds after each pass, with at least 3 seconds between passes. Each
-pass refreshes the first ten `worker-list` entries and advances one history
-page of ten across all Runs. Expired cursors restart history on the next pass. Up to ten
-additional pending dispatches rotate through `worker-show` checks per pass.
-The in-memory list holds up to 1,024 entries. History recovers overflow
-and rebuilds the list after a restart. Calls run sequentially with
+pass refreshes up to 20 recent `worker-list` entries and advances one
+history page of ten across all Runs. Expired cursors restart history on
+the next pass. Each new pass requires list evidence before any detail
+lookup, including retries. Calls run sequentially with
 a four-second timeout and a 4 MiB output limit each. Inaccessible, stale or
 inconsistent records may be missed. Identifiers for queued dispatches and
 their trace and span IDs persist in `activity.sqlite` until purge, scoped by
