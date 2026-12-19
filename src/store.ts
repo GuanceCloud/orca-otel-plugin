@@ -69,6 +69,7 @@ export class Store {
   CREATE TABLE IF NOT EXISTS coord_ops(op_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL, caller_hash TEXT NOT NULL,
     started_at INTEGER NOT NULL, ended_at INTEGER, max_child_end INTEGER, status TEXT NOT NULL,
     outcome TEXT, touched INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS coord_starts(token TEXT PRIMARY KEY, op_key TEXT NOT NULL, pid INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS coord_active_ops(caller_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL, updated_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS coord_dispatches(dispatch_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL,
     run_hash TEXT NOT NULL, task_hash TEXT NOT NULL, dispatch_hash TEXT NOT NULL,
@@ -116,6 +117,9 @@ export class Store {
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
     this.db.prepare("DELETE FROM coord_ops WHERE touched<?").run(before);
+    this.db.exec(
+      "DELETE FROM coord_starts WHERE NOT EXISTS (SELECT 1 FROM coord_ops WHERE coord_ops.op_key=coord_starts.op_key)",
+    );
     this.db
       .prepare("DELETE FROM coord_active_ops WHERE updated_at<?")
       .run(before);
@@ -251,6 +255,7 @@ export class Store {
     opHash: string;
     callerHash: string;
     startedAt: number;
+    implicit?: boolean;
   }) {
     const { opHash, callerHash, startedAt } = input;
     if (!validHash(opHash) || !validHash(callerHash) || !validTime(startedAt))
@@ -269,9 +274,22 @@ export class Store {
       db.prepare(
         "INSERT INTO coord_ops(op_key,op_hash,caller_hash,started_at,status,touched) VALUES(?,?,?,?,?,?)",
       ).run(this.prefix + opHash, opHash, callerHash, startedAt, "open", now);
-      db.prepare(
-        "INSERT OR REPLACE INTO coord_active_ops(caller_key,op_hash,updated_at) VALUES(?,?,?)",
-      ).run(this.prefix + callerHash, opHash, now);
+      // Once calls overlap, require explicit IDs until a fresh, isolated start.
+      const key = this.prefix + callerHash;
+      db.prepare("DELETE FROM coord_active_ops WHERE caller_key=?").run(key);
+      if (
+        input.implicit !== false &&
+        !db
+          .prepare(
+            "SELECT 1 FROM coord_ops WHERE substr(op_key,1,?)=? AND caller_hash=? AND status='open' AND op_hash<>?",
+          )
+          .get(this.prefix.length, this.prefix, callerHash, opHash)
+      )
+        db.prepare("INSERT INTO coord_active_ops VALUES(?,?,?)").run(
+          key,
+          opHash,
+          now,
+        );
       db.exec("COMMIT");
       return { ok: true as const, opHash, startedAt };
     } catch (err) {
@@ -282,25 +300,67 @@ export class Store {
 
   activeOperation(callerHash: string) {
     if (!validHash(callerHash)) return;
-    const row = this.db
+    return this.db
       .prepare(
         `SELECT o.op_hash AS opHash, o.started_at AS startedAt
-         FROM coord_active_ops a
-         JOIN coord_ops o ON o.op_key = ?
-         WHERE a.caller_key = ? AND o.status = 'open'`,
+      FROM coord_active_ops a JOIN coord_ops o ON o.op_key = ? || a.op_hash
+      WHERE a.caller_key=? AND o.status='open'`,
       )
-      .get(
-        this.prefix +
-          (
-            this.db
-              .prepare(
-                "SELECT op_hash FROM coord_active_ops WHERE caller_key=?",
-              )
-              .get(this.prefix + callerHash) as { op_hash: string } | undefined
-          )?.op_hash,
-        this.prefix + callerHash,
-      ) as { opHash: string; startedAt: number } | undefined;
-    return row;
+      .get(this.prefix, this.prefix + callerHash) as
+      { opHash: string; startedAt: number } | undefined;
+  }
+
+  // Never hold the database write lock while the external CLI is running.
+  reserveStart(
+    callerHash: string,
+    selected: string | undefined,
+    dispatchedAt: number,
+  ) {
+    const db = this.db;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const opHash = selected ?? this.activeOperation(callerHash)?.opHash;
+      const op =
+        opHash &&
+        db
+          .prepare("SELECT started_at,status FROM coord_ops WHERE op_key=?")
+          .get(this.prefix + opHash);
+      if (
+        !opHash ||
+        !op ||
+        op.status !== "open" ||
+        dispatchedAt < Number(op.started_at)
+      ) {
+        db.exec("ROLLBACK");
+        return {
+          ok: false as const,
+          reason: !opHash
+            ? "No active coordinator operation"
+            : !op
+              ? "Unknown coordinator operation"
+              : op.status !== "open"
+                ? "Coordinator operation is already closed"
+                : "Invalid dispatch timestamp",
+        };
+      }
+      const token = randomUUID();
+      db.prepare("INSERT INTO coord_starts VALUES(?,?,?)").run(
+        token,
+        this.prefix + opHash,
+        process.pid,
+      );
+      db.exec("COMMIT");
+      return { ok: true as const, opHash, token };
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  releaseStart(token: string) {
+    this.db
+      .prepare("DELETE FROM coord_starts WHERE token=? AND pid=?")
+      .run(token, process.pid);
   }
 
   hasBoundDispatch(dispatchHash: string, opHash?: string) {
@@ -323,17 +383,16 @@ export class Store {
   }
 
   bindDispatch(input: {
-    opHash?: string;
-    callerHash: string;
+    opHash: string;
+    token: string;
     runHash: string;
     taskHash: string;
     dispatchHash: string;
     dispatchedAt: number;
   }) {
-    const { callerHash, runHash, taskHash, dispatchHash, dispatchedAt } = input;
+    const { opHash, runHash, taskHash, dispatchHash, dispatchedAt } = input;
     if (
-      (input.opHash !== undefined && !validHash(input.opHash)) ||
-      !validHash(callerHash) ||
+      !validHash(opHash) ||
       !validHash(runHash) ||
       !validHash(taskHash) ||
       !validHash(dispatchHash) ||
@@ -344,16 +403,15 @@ export class Store {
     const now = Date.now();
     db.exec("BEGIN IMMEDIATE");
     try {
-      const opHash =
-        input.opHash ??
-        (
-          db
-            .prepare("SELECT op_hash FROM coord_active_ops WHERE caller_key=?")
-            .get(this.prefix + callerHash) as { op_hash: string } | undefined
-        )?.op_hash;
-      if (!opHash) {
+      if (
+        !db
+          .prepare(
+            "DELETE FROM coord_starts WHERE token=? AND op_key=? AND pid=?",
+          )
+          .run(input.token, this.prefix + opHash, process.pid).changes
+      ) {
         db.exec("ROLLBACK");
-        return { ok: false as const, reason: "no_active_operation" as const };
+        return { ok: false as const, reason: "missing_reservation" as const };
       }
       const op = db
         .prepare("SELECT started_at, status FROM coord_ops WHERE op_key=?")
@@ -412,8 +470,7 @@ export class Store {
     outcome: CoordinatorOutcome;
     settlementSource: SettlementSource;
     errorKind?: string;
-    settledAt: number;
-    allowIdempotentReplay?: boolean;
+    settledAt?: number;
   }) {
     const {
       runHash,
@@ -422,8 +479,7 @@ export class Store {
       outcome,
       settlementSource,
       errorKind,
-      settledAt,
-      allowIdempotentReplay,
+      settledAt = Date.now(),
     } = input;
     if (
       (input.opHash !== undefined && !validHash(input.opHash)) ||
@@ -474,7 +530,7 @@ export class Store {
           (row.error_kind ?? undefined) === errorKind;
         if (
           samePayload &&
-          (allowIdempotentReplay || row.settled_at === settledAt)
+          (input.settledAt === undefined || row.settled_at === settledAt)
         ) {
           db.exec("COMMIT");
           return {
@@ -492,23 +548,13 @@ export class Store {
         return { ok: false as const, reason: "invalid_timing" as const };
       }
       const op = db
-        .prepare(
-          "SELECT started_at, ended_at, status FROM coord_ops WHERE op_key=?",
-        )
-        .get(this.prefix + row.op_hash) as
-        | { started_at: number; ended_at: number | null; status: string }
-        | undefined;
+        .prepare("SELECT started_at FROM coord_ops WHERE op_key=?")
+        .get(this.prefix + row.op_hash) as { started_at: number } | undefined;
       if (!op || row.dispatched_at < op.started_at) {
         db.exec("ROLLBACK");
         return { ok: false as const, reason: "unknown_operation" as const };
       }
-      if (
-        op.status === "closed" &&
-        (op.ended_at == null || settledAt > op.ended_at)
-      ) {
-        db.exec("ROLLBACK");
-        return { ok: false as const, reason: "operation_closed" as const };
-      }
+      // Closing freezes membership, not the lifetime of existing dispatches.
       db.prepare(
         `UPDATE coord_dispatches
          SET status='settled', outcome=?, settlement_source=?, error_kind=?, settled_at=?, touched=?
@@ -610,6 +656,13 @@ export class Store {
         db.exec("ROLLBACK");
         return { ok: false as const, reason: "unknown_operation" as const };
       }
+      const pendingCount = (
+        db
+          .prepare(
+            "SELECT count(*) AS n FROM coord_dispatches WHERE substr(dispatch_key,1,?)=? AND op_hash=? AND status='pending'",
+          )
+          .get(this.prefix.length, this.prefix, opHash) as { n: number }
+      ).n;
       const endedAt =
         input.endedAt ??
         Math.max(now, op.max_child_end ?? 0, op.started_at + 1);
@@ -624,19 +677,27 @@ export class Store {
             idempotent: true as const,
             opHash,
             durationMs: (op.ended_at ?? endedAt) - op.started_at,
-            pendingCount: 0,
+            pendingCount,
           };
         }
         db.exec("ROLLBACK");
         return { ok: false as const, reason: "already_closed" as const };
       }
-      const pendingCount = (
-        db
-          .prepare(
-            "SELECT count(*) AS n FROM coord_dispatches WHERE substr(dispatch_key,1,?)=? AND op_hash=? AND status='pending'",
-          )
-          .get(this.prefix.length, this.prefix, opHash) as { n: number }
-      ).n;
+      for (const row of db
+        .prepare("SELECT token,pid FROM coord_starts WHERE op_key=?")
+        .all(this.prefix + opHash)) {
+        try {
+          // Signal zero probes liveness without sending a signal.
+          process.kill(Number(row.pid), 0);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+            db.prepare("DELETE FROM coord_starts WHERE token=?").run(row.token);
+            continue;
+          }
+        }
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "dispatch_in_progress" as const };
+      }
       if (pendingCount > 0 && !allowPending) {
         db.exec("ROLLBACK");
         return {

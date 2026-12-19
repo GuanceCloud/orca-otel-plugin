@@ -453,38 +453,73 @@ manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by han
 
 ### Workflow
 
-1. Open an explicit coordinator operation root:
+Use the installed command and keep the returned operation ID. In these examples
+`$caller` is the Orca session handle and `$op` is the `opId` from the first command.
+Use a disposable profile and a loopback receiver when testing.
 
-   ```bash
-   ~/.config/orca-otel-plugin/bin/orca-otel op-start --json
-   ```
+```bash
+otel="$HOME/.config/orca-otel-plugin/bin/orca-otel"
+"$otel" op-start --json
+"$otel" worker-start --op "$op" --from "$caller" --environment local --spec "Task brief" --worktree current --agent codex --json
+"$otel" check --terminal "$caller" --environment local --json
+"$otel" op-end --op "$op" --json
+"$otel" status --json
+```
 
-2. Start one or more supervised workers using the same flags as `orca orchestration worker-start`:
+**Native commands.** Use `--json` for automatic telemetry with `worker-start`,
+`check`, `worker-stop` and `worker-abandon`. Native text has no stable correlation
+contract. Text mode passes through without binding or settlement. The wrapper
+preserves stdout, stderr and the native exit code. Telemetry warnings go to
+stderr. Neither dispatch nor consuming check is repeated for telemetry.
+Wrapper options accept separate or equals values before `--`. Native values and
+the tail starting at `--` pass through unchanged. The wrapper forwards
+`--retry-request` without consuming an adjacent option. Orca 1.4.299 documents
+`--retry-request <id>` and validates the ID itself.
 
-   ```bash
-   ~/.config/orca-otel-plugin/bin/orca-otel worker-start --environment local --spec "Task brief" --worktree current --agent codex --json
-   ```
+**Operation selection.** Use explicit `--op` with concurrent or shared callers.
+A single isolated operation can be selected implicitly by agent session or
+terminal handle. Overlapping starts disable implicit selection for those
+operations. A missing identity requires explicit selection. Dispatch reserves
+the selected operation before invoking Orca. Even `op-end --allow-pending`
+rejects an in-flight start. Retry the close after the start returns.
+A successful JSON receipt requires consistent run, task and dispatch IDs.
+An exit-zero `ok=true` receipt with `state=outcome_unknown`,
+`stage=turn_start_unobserved` and no failed stage stays pending. It proves
+neither success nor failure. Do not dispatch it again.
 
-   Only a successful `worker-start` receipt binds the child dispatch (`runId`, `taskId`, `dispatchId`) to the open coordinator operation, using the coordinator-measured dispatch start timestamp. Orca flags such as `--spec`, `--spec-file`, `--task`, `--item`, `--worktree`, and `--agent` are passed through verbatim; telemetry failures after a successful dispatch never fail or re-run `worker-start`.
+**Settlement.** Concise check messages can omit the run ID. For a bound
+pending dispatch, a worker completion or escalation triggers a targeted
+`worker-show --dispatch <id> --full --json` on the same environment.
+Only a matching run, task and dispatch with a confirmed terminal state and
+valid `dispatch.completedAt` can settle. A lost worker alone is inconclusive.
+The wrapper retries a failed read once. If still pending, reconcile directly
+without consuming another delivery. Omit `--op` on check for a mixed batch.
+A supplied `--op` limits telemetry to one operation, while Orca still delivers
+its normal batch.
 
-3. Settle each worker on `worker_done` or explicit termination:
-   - Wrapper paths (no manual ID copying):
-     - `orca-otel check ...` settles `worker_done` and terminal `escalation` (`stopReason`) messages returned by Orca.
-     - `orca-otel worker-stop --dispatch <id> ...` and `orca-otel worker-abandon --dispatch <id> ...` settle confirmed explicit terminations.
-   - Chat-wake paths:
-     - `orca-otel worker-settle --run <runId> --task <taskId> --dispatch <dispatchId> --outcome succeeded|failed|cancelled|stopped|abandoned|exited|lost [--at <ms>]`
-     - `orca-otel worker-settle --receipt <path|->`
-     - `orca-otel worker-settle --dispatch <dispatchId> --from-show` (queries `orca orchestration worker-show --dispatch <dispatchId> --full --json` for that already-bound dispatch only, verifies `runId`/`taskId`/`dispatchId` and authoritative terminal status, and records the authoritative `dispatch.completedAt` timestamp without substituting delayed command execution time or misclassifying unknown/stopped states as `worker_done`)
+```bash
+"$otel" worker-settle --dispatch "$dispatch" --from-show --environment local --op "$op" --json
+"$otel" worker-settle --receipt receipt.json --op "$op" --json
+"$otel" worker-settle --run "$run" --task "$task" --dispatch "$dispatch" --outcome succeeded --op "$op" --json
+```
 
-   Each settlement verifies that hashed `runId`, `taskId`, `dispatchId` (and optional `--op`) match the bound `worker-start` record and that `settledAt > dispatchedAt`. It enqueues both signals in `activity.sqlite` and flushes OTLP immediately without waiting for the next pane activation.
+Choose one settlement path. Manual outcomes include `succeeded`, `failed`,
+`cancelled`, `stopped`, `abandoned` and `exited`. Use epoch milliseconds for
+`--dispatched-at` on start and `--at` on manual settlement or operation
+boundaries. For check and show, `--at` must agree with the authoritative time.
+Manual settlement without a timestamp uses the first local observation.
+Replays reuse that timestamp and reject conflicting outcomes, sources or
+explicit times. Each new settlement enqueues traces and metrics independently.
+Use `flush --json` to retry due jobs.
 
-4. Close the coordinator operation root and flush immediately:
-
-   ```bash
-   ~/.config/orca-otel-plugin/bin/orca-otel op-end --json
-   ```
-
-   Use `orca-otel flush --json` to retry any queued jobs when the background plugin worker is idle. When `gtrace.json` is absent or `enabled` is not `true`, wrapper commands pass straight through to `orca orchestration` without creating `activity.sqlite` or blocking execution.
+**Closing.** By default, pending children prevent close. With
+`op-end --allow-pending`, the root ends at the coordinator's close time and
+accepts no new dispatches. Existing children may finish later and retain
+their own true end times, even beyond the root. Late settlement neither
+rewrites nor resends the root. Reconcile within the seven-day local retention
+period. Disabled or absent configuration leaves native commands uninstrumented.
+Delivery diagnostics use an allowlisted source (`pane_activity`,
+`coordinator_operation` or `worker_dispatch`) and anonymous activity hashes.
 
 ### Semantics and privacy
 

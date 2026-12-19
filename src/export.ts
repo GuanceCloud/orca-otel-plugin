@@ -90,7 +90,7 @@ function childSpanId(
   return candidate;
 }
 
-function parseMeta(
+export function parseMeta(
   raw: string | JobMeta | null | undefined,
 ): JobMeta | undefined {
   if (raw == null) return;

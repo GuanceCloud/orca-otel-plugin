@@ -354,9 +354,45 @@ async function exercise(t, launcher) {
     env: "test",
     name: "中文 test",
   });
+  const bin = join(root, "bin");
+  const wrapper = windows ? "orca-otel.cmd" : "orca-otel";
+  const manifest = join(bin, ".orca-otel-managed.json");
+  const keep = join(bin, "keep.cmd");
+  async function verifyWrapper() {
+    const marker = JSON.parse(readFileSync(manifest, "utf8"));
+    assert.equal(marker.managedBy, "local.guance-gtrace");
+    assert.equal(marker.version, 1);
+    assert.deepEqual(marker.entries, [
+      "orca-otel.mjs",
+      "cli.mjs",
+      "src",
+      wrapper,
+    ]);
+    for (const name of marker.entries) assert(existsSync(join(bin, name)));
+    const options = { cwd: bin, env, timeout: 30000 };
+    // The Unicode installer token cannot be used as an HTTP header.
+    const original = readFileSync(config);
+    writeFileSync(config, JSON.stringify({ ...read(), headers: {} }));
+    try {
+      const result = windows
+        ? await execute(
+            env.ComSpec,
+            ["/d", "/c", wrapper, "status", "--json"],
+            options,
+          )
+        : await execute(join(bin, wrapper), ["status", "--json"], options);
+      assert.equal(JSON.parse(result.stdout).enabled, read().enabled);
+    } finally {
+      writeFileSync(config, original);
+    }
+  }
+  await verifyWrapper();
+  writeFileSync(keep, "unrelated");
+  writeFileSync(join(bin, wrapper), "stale");
   const before = { ...read(), custom: 42, enabled: false };
   writeFileSync(config, JSON.stringify(before));
   await run(0, oss, archive, "--no-config", ...approve);
+  await verifyWrapper();
   assert.equal(readFileSync(config, "utf8"), JSON.stringify(before));
   await run(0, github, "latest", ...approve);
   assert.deepEqual(read(), before);
@@ -382,7 +418,13 @@ async function exercise(t, launcher) {
   writeFileSync(other, "unrelated");
   await run(0, github, archive, "--uninstall");
   assert(existsSync(db) && existsSync(config));
+  assert(!existsSync(manifest) && !existsSync(join(bin, wrapper)));
+  assert.equal(readFileSync(keep, "utf8"), "unrelated");
+  await run(0, oss, archive, "--no-config", ...approve);
+  await verifyWrapper();
   await run(0, github, archive, "--uninstall", "--purge");
+  assert(!existsSync(manifest) && !existsSync(join(bin, wrapper)));
+  assert.equal(readFileSync(keep, "utf8"), "unrelated");
   assert(!existsSync(db) && !existsSync(config) && existsSync(other));
   assert.doesNotMatch(readFileSync(calls, "utf8"), /synthetic/);
   t.diagnostic(
