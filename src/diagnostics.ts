@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi } from "orca/worker";
-import type { Delivery } from "./export.ts";
+import { parseMeta, type Delivery } from "./export.ts";
 import { maxRetries, type Job } from "./store.ts";
 import { activityId } from "./activity.ts";
 import { executor } from "./source.ts";
@@ -67,8 +67,14 @@ export function diagnostics(orca: OrcaWorkerApi, config?: Config) {
   ) {
     const { signal, tries } = job;
     const source = `activity=${activityId(job).slice(0, 12)} executor=${executor(job.executor)} `;
+    let kind;
+    try {
+      kind = parseMeta(job.meta)?.kind ?? "pane_activity";
+    } catch {
+      kind = "unknown";
+    }
     const emit = (message: string, level: Level = "WARN") =>
-      report(message, level, source);
+      report(message + " source=" + kind, level, source);
 
     if (!Number.isSafeInteger(tries) || tries < 0)
       return emit("Invalid queue counter");

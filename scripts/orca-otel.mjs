@@ -34,13 +34,46 @@ const hashOp = (id) => hash("orca.coord.op.v1", id);
 const hashRun = (id) => hash("orca.run.v1", id);
 const hashTask = (id) => hash("orca.task.v1", id);
 const hashDispatch = (id) => hash("orca.dispatch.v1", id);
+const session = process.env.ORCA_AGENT_SESSION_ID?.trim();
+const terminal = process.env.ORCA_TERMINAL_HANDLE?.trim();
 const callerHash = () =>
-  hash(
-    "orca.caller.v1",
-    process.env.ORCA_TERMINAL_HANDLE?.trim() ||
-      process.env.ORCA_AGENT_SESSION_ID?.trim() ||
-      "default",
-  );
+  hash("orca.caller.v1", session || terminal || "anonymous");
+
+function consistentId(...values) {
+  const present = values.filter((value) => value != null);
+  if (present.every((value) => identifier(value) && value === present[0]))
+    return present[0];
+  throw Error("Conflicting correlation IDs");
+}
+
+function correlation(r) {
+  const d = r.dispatch;
+  return {
+    runId: consistentId(
+      r.runId,
+      r.run_id,
+      r.run?.id,
+      d?.runId,
+      d?.run_id,
+      r.task?.runId,
+      r.task?.run_id,
+    ),
+    taskId: consistentId(
+      r.taskId,
+      r.task_id,
+      r.task?.id,
+      d?.taskId,
+      d?.task_id,
+    ),
+    dispatchId: consistentId(
+      r.dispatchId,
+      r.dispatch_id,
+      d?.id,
+      d?.dispatchId,
+      r.worker?.dispatchId,
+    ),
+  };
+}
 
 function parseTimestamp(raw, label) {
   if (raw === undefined) return undefined;
@@ -49,12 +82,6 @@ function parseTimestamp(raw, label) {
   if (!Number.isSafeInteger(n) || n <= 0 || n > 18446744073709)
     throw Error(`Invalid ${label} timestamp`);
   return n;
-}
-
-function firstId(...values) {
-  for (const value of values) {
-    if (identifier(value)) return value;
-  }
 }
 
 function tryJson(text) {
@@ -114,7 +141,7 @@ function normalizeOutcome(raw, sourceOverride) {
       settlementSource: sourceOverride ?? "worker_abandon",
       errorKind: "abandoned",
     };
-  if (raw === "exited" || raw === "lost")
+  if (raw === "exited")
     return {
       outcome: "failure",
       settlementSource: sourceOverride ?? "escalation",
@@ -125,7 +152,7 @@ function normalizeOutcome(raw, sourceOverride) {
 function classifyShowRecord(r) {
   const d =
     r?.dispatch && typeof r.dispatch === "object" ? r.dispatch : undefined;
-  const conciseState = firstId(r?.state, r?.worker?.state);
+  const conciseState = consistentId(r?.state, r?.worker?.state);
   if (
     conciseState === "unknown" ||
     conciseState === "outcome_unknown" ||
@@ -139,13 +166,14 @@ function classifyShowRecord(r) {
     return undefined;
   if (!d || typeof d.status !== "string") return undefined;
 
-  const stopReason = firstId(
+  const stopReason = consistentId(
     d.stopReason,
     d.stop_reason,
     r?.stopReason,
     r?.stop_reason,
     r?.worker?.stopReason,
   );
+  if (stopReason === "lost" || conciseState === "lost") return;
   const taskResultRaw = r?.task?.result ?? d.result;
   const taskResult =
     typeof taskResultRaw === "string"
@@ -172,16 +200,11 @@ function classifyShowRecord(r) {
   }
 
   if (d.status === "failed") {
-    if (
-      stopReason === "exited" ||
-      stopReason === "lost" ||
-      conciseState === "exited" ||
-      conciseState === "lost"
-    ) {
+    if (stopReason === "exited" || conciseState === "exited") {
       return {
         outcome: "failure",
         settlementSource: "escalation",
-        errorKind: stopReason ?? conciseState,
+        errorKind: "exited",
       };
     }
     if (stopReason === "stopped" || conciseState === "stopped") {
@@ -214,7 +237,7 @@ function classifyShowRecord(r) {
       return {
         outcome: "failure",
         settlementSource: "escalation",
-        errorKind: stopReason ?? "failure",
+        errorKind: "failure",
       };
     }
     return {
@@ -278,7 +301,7 @@ async function flushStore(store) {
   }
 }
 
-function runOrca(args) {
+function runOrca(args, { lookup = false, capture = true } = {}) {
   const cli = resolveCLI();
   const [command, argv, options] = cliInvocation(cli, [
     "orchestration",
@@ -287,10 +310,18 @@ function runOrca(args) {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(command, argv, {
       ...options,
-      stdio: ["inherit", "pipe", "inherit"],
+      stdio: [
+        lookup ? "ignore" : "inherit",
+        capture ? "pipe" : "inherit",
+        lookup ? "ignore" : "inherit",
+      ],
+      ...(lookup ? { timeout: 3000 } : {}),
     });
     const chunks = [];
-    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.stdout?.on("data", (chunk) => {
+      if (!lookup) process.stdout.write(chunk);
+      chunks.push(chunk);
+    });
     child.on("error", rejectRun);
     child.on("close", (code, signal) => {
       resolveRun({
@@ -326,19 +357,11 @@ const orcaValueFlags = new Set([
   "--timeout-ms",
   "--run",
   "--from",
-  "--retry-request",
   "--item",
   "--for",
   "--ack",
   "--types",
   "--dispatch",
-  "--subject",
-  "--body",
-  "--body-file",
-  "--type",
-  "--priority",
-  "--thread-id",
-  "--payload",
 ]);
 
 function splitWrapperArgs(args, allowed) {
@@ -346,6 +369,7 @@ function splitWrapperArgs(args, allowed) {
   const forwarded = [];
   const scopeFlags = [];
   let dispatchArg;
+  let json = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") {
@@ -367,8 +391,13 @@ function splitWrapperArgs(args, allowed) {
       }
     }
     if (matched) continue;
+    if (arg === "--json") json = true;
     forwarded.push(arg);
-    if (orcaValueFlags.has(arg) && i + 1 < args.length) {
+    if (
+      orcaValueFlags.has(arg) &&
+      i + 1 < args.length &&
+      args[i + 1] !== "--"
+    ) {
       const value = args[++i];
       forwarded.push(value);
       if (arg === "--environment" || arg === "--pairing-code")
@@ -383,8 +412,8 @@ function splitWrapperArgs(args, allowed) {
       dispatchArg = arg.slice("--dispatch=".length);
     }
   }
-  if (!forwarded.includes("--json")) forwarded.push("--json");
-  return { wrapper, forwarded, scopeFlags, dispatchArg };
+
+  return { wrapper, forwarded, scopeFlags, dispatchArg, json };
 }
 
 function outputJsonOrText(wantJson, payload, text) {
@@ -416,6 +445,7 @@ async function handleOpStart(args) {
       opHash: hashOp(opId),
       callerHash: callerHash(),
       startedAt,
+      implicit: Boolean(session || terminal),
     });
     if (!res.ok) {
       console.error(`Failed to start coordinator operation: ${res.reason}`);
@@ -434,7 +464,7 @@ async function handleOpStart(args) {
 }
 
 async function handleWorkerStart(args) {
-  const { wrapper, forwarded } = splitWrapperArgs(args, [
+  const { wrapper, forwarded, json } = splitWrapperArgs(args, [
     "--op",
     "--dispatched-at",
   ]);
@@ -449,112 +479,93 @@ async function handleWorkerStart(args) {
   const opHash = opId ? hashOp(opId) : undefined;
   const caller = callerHash();
 
-  let preflight;
+  let store, reservation;
   try {
-    preflight = openStore();
-  } catch {
-    console.error("[orca-otel] WARN telemetry storage unavailable");
-  }
-  if (preflight) {
-    try {
-      if (opHash) {
-        const row = preflight.store.db
-          .prepare("SELECT status, started_at FROM coord_ops WHERE op_key=?")
-          .get(queueScope(preflight.config) + ":" + opHash);
-        if (!row) {
-          console.error(
-            "Unknown coordinator operation. Run 'orca-otel op-start' first.",
-          );
-          process.exitCode = 1;
-          return;
-        }
-        if (row.status !== "open") {
-          console.error("Coordinator operation is already closed.");
-          process.exitCode = 1;
-          return;
-        }
-        if (dispatchedAt < row.started_at) {
-          console.error(
-            "Dispatch timestamp cannot precede the coordinator operation start.",
-          );
-          process.exitCode = 1;
-          return;
-        }
-      } else if (!preflight.store.activeOperation(caller)) {
+    if (json) store = openStore()?.store;
+    if (store) {
+      const selected = store.reserveStart(caller, opHash, dispatchedAt);
+      if (!selected.ok) {
+        store.db.close();
         console.error(
-          "No active coordinator operation. Run 'orca-otel op-start' first or pass '--op <id>'.",
+          selected.reason + ". Pass --op for an explicit operation.",
         );
         process.exitCode = 1;
         return;
       }
-    } finally {
-      preflight.store.db.close();
+      reservation = selected;
     }
+  } catch {
+    console.error("[orca-otel] WARN telemetry storage unavailable");
   }
 
-  const run = await runOrca(["worker-start", ...forwarded]);
-  if (run.stdout) process.stdout.write(run.stdout);
-  if (run.code !== 0) {
-    process.exitCode = run.code;
-    return;
-  }
   try {
-    const parsed = tryJson(run.stdout);
-    const r = parsed?.result;
-    if (
-      parsed?.ok !== true ||
-      !r ||
-      typeof r !== "object" ||
-      r.failedStage != null ||
-      ["failed", "outcome_unknown"].includes(r.status) ||
-      ["failed", "outcome_unknown"].includes(r.startStatus) ||
-      ["failed", "outcome_unknown"].includes(r.outcome) ||
-      ["failed", "outcome_unknown"].includes(r.readiness) ||
-      ["failed", "outcome_unknown"].includes(r.state)
-    ) {
-      return;
-    }
-    const runId = firstId(
-      r.runId,
-      r.run?.id,
-      r.dispatch?.runId,
-      r.task?.runId,
-      r.task?.run_id,
-    );
-    const taskId = firstId(
-      r.taskId,
-      r.task?.id,
-      r.dispatch?.taskId,
-      r.dispatch?.task_id,
-    );
-    const dispatchId = firstId(
-      r.dispatchId,
-      r.dispatch?.id,
-      r.worker?.dispatchId,
-    );
-    if (!runId || !taskId || !dispatchId) return;
-
-    const opened = openStore();
-    if (!opened) return;
+    const run = await runOrca(["worker-start", ...forwarded], {
+      capture: json,
+    });
+    process.exitCode = run.code;
+    if (run.code !== 0 || !reservation) return;
     try {
-      const bound = opened.store.bindDispatch({
-        opHash,
-        callerHash: caller,
+      const parsed = tryJson(run.stdout);
+      const r = parsed?.result;
+      if (
+        parsed?.ok !== true ||
+        !r ||
+        parsed.failedStage != null ||
+        r.failedStage != null ||
+        r.ok === false
+      )
+        return;
+      const states = [
+        r.status,
+        r.startStatus,
+        r.outcome,
+        r.readiness,
+        r.state,
+        r.dispatch?.status,
+      ];
+      if (
+        states.some((x) =>
+          [
+            "failed",
+            "failure",
+            "cancelled",
+            "canceled",
+            "lost",
+            "abandoned",
+            "stopped",
+          ].includes(x),
+        )
+      )
+        return;
+      if (
+        states.includes("outcome_unknown") &&
+        r.stage !== "turn_start_unobserved"
+      )
+        return;
+      const { runId, taskId, dispatchId } = correlation(r);
+      if (!runId || !taskId || !dispatchId) return;
+      const bound = store.bindDispatch({
+        ...reservation,
         runHash: hashRun(runId),
         taskHash: hashTask(taskId),
         dispatchHash: hashDispatch(dispatchId),
         dispatchedAt,
       });
-      if (!bound.ok) {
+      if (!bound.ok)
         console.error(
-          `[orca-otel] WARN failed to bind worker dispatch: ${bound.reason}`,
+          "[orca-otel] WARN failed to bind worker dispatch: " + bound.reason,
         );
-      }
-    } finally {
-      opened.store.db.close();
+      else reservation = undefined;
+    } catch {
+      console.error("[orca-otel] WARN failed to record telemetry");
     }
-  } catch {
-    console.error("[orca-otel] WARN failed to record telemetry");
+  } finally {
+    try {
+      if (reservation) store.releaseStart(reservation.token);
+    } catch {
+      console.error("[orca-otel] WARN failed to release dispatch reservation");
+    }
+    store?.db.close();
   }
 }
 
@@ -566,56 +577,47 @@ function parseCheckMessage(message, fallbackRunId) {
       : message.payload && typeof message.payload === "object"
         ? message.payload
         : undefined;
-  let resolved;
-  if (message.type === "worker_done") {
-    const raw = firstId(message.outcome, payload?.outcome);
-    if (raw === "succeeded" || raw === "failed") {
-      resolved = normalizeOutcome(raw, "worker_done");
-    }
-  } else if (message.type === "escalation") {
-    const stopReason = firstId(
-      message.stopReason,
-      payload?.stopReason,
-      message.stop_reason,
-      payload?.stop_reason,
-    );
-    if (
-      stopReason === "exited" ||
-      stopReason === "lost" ||
-      stopReason === "failed" ||
-      stopReason === "stopped" ||
-      stopReason === "cancelled" ||
-      stopReason === "canceled"
-    ) {
-      resolved = normalizeOutcome(stopReason, "escalation");
-    }
-  }
-  if (!resolved) return;
-  const runId = firstId(
+  if (!["worker_done", "escalation"].includes(message.type)) return;
+  const runId = consistentId(
     message.runId,
     message.run_id,
     payload?.runId,
     payload?.run_id,
     fallbackRunId,
   );
-  const taskId = firstId(
+  const taskId = consistentId(
     message.taskId,
     message.task_id,
     payload?.taskId,
     payload?.task_id,
   );
-  const dispatchId = firstId(
+  const dispatchId = consistentId(
     message.dispatchId,
     message.dispatch_id,
     payload?.dispatchId,
     payload?.dispatch_id,
   );
-  if (!runId || !taskId || !dispatchId) return;
+  if (!dispatchId) return;
+  const outcome = consistentId(message.outcome, payload?.outcome);
+  const reason = consistentId(
+    message.stopReason,
+    message.stop_reason,
+    payload?.stopReason,
+    payload?.stop_reason,
+  );
+  if (reason === "lost") return;
+  const resolved =
+    message.type === "worker_done" && ["succeeded", "failed"].includes(outcome)
+      ? normalizeOutcome(outcome, "worker_done")
+      : undefined;
   return { runId, taskId, dispatchId, ...resolved };
 }
 
 async function handleCheck(args) {
-  const { wrapper, forwarded } = splitWrapperArgs(args, ["--op", "--at"]);
+  const { wrapper, forwarded, scopeFlags, json } = splitWrapperArgs(args, [
+    "--op",
+    "--at",
+  ]);
   const explicitAt = parseTimestamp(wrapper["--at"], "--at");
   const opId = wrapper["--op"];
   if (opId !== undefined && !identifier(opId)) {
@@ -624,9 +626,8 @@ async function handleCheck(args) {
     return;
   }
   const opHash = opId ? hashOp(opId) : undefined;
-  const run = await runOrca(["check", ...forwarded]);
-  const measuredAt = explicitAt ?? Date.now();
-  if (run.stdout) process.stdout.write(run.stdout);
+  const run = await runOrca(["check", ...forwarded], { capture: json });
+
   if (run.code !== 0) {
     process.exitCode = run.code;
     return;
@@ -642,38 +643,62 @@ async function handleCheck(args) {
         : Array.isArray(r.rows)
           ? r.rows
           : [];
-    const fallbackRunId = firstId(
+    const fallbackRunId = consistentId(
       r.runId,
+      r.run_id,
       r.run?.id,
       r.delivery?.runId,
       r.delivery?.run_id,
     );
-    const settlements = messages
-      .map((m) => parseCheckMessage(m, fallbackRunId))
-      .filter(Boolean);
-    if (!settlements.length) return;
+    if (!messages.length) return;
     const opened = openStore();
     if (!opened) return;
     try {
       let anyNew = false;
-      for (const item of settlements) {
-        const res = opened.store.settleDispatch({
-          opHash,
-          runHash: hashRun(item.runId),
-          taskHash: hashTask(item.taskId),
-          dispatchHash: hashDispatch(item.dispatchId),
-          outcome: item.outcome,
-          settlementSource: item.settlementSource,
-          errorKind: item.errorKind,
-          settledAt: measuredAt,
-          allowIdempotentReplay: true,
-        });
-        if (!res.ok) {
-          console.error(
-            `[orca-otel] WARN skipped settlement during check: ${res.reason}`,
-          );
-        } else if (!res.idempotent) {
-          anyNew = true;
+      const seen = new Set();
+      for (const message of messages) {
+        try {
+          const item = parseCheckMessage(message, fallbackRunId);
+          if (!item || seen.has(item.dispatchId)) continue;
+          const dispatchHash = hashDispatch(item.dispatchId);
+          const bound = opened.store.hasBoundDispatch(dispatchHash, opHash);
+          if (!bound.ok || bound.status !== "pending") continue;
+
+          // Only the read-only lookup may be retried. A check consumes its delivery.
+          let shown;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            shown = await fetchShowRecord(item.dispatchId, scopeFlags).catch(
+              () => undefined,
+            );
+            if (shown?.classified && shown.completedAt) break;
+          }
+          seen.add(item.dispatchId);
+          if (
+            !shown?.classified ||
+            !shown.completedAt ||
+            (item.runId && item.runId !== shown.runId) ||
+            (item.taskId && item.taskId !== shown.taskId) ||
+            (item.outcome && item.outcome !== shown.classified.outcome) ||
+            (explicitAt !== undefined && explicitAt !== shown.completedAt)
+          ) {
+            console.error(
+              "[orca-otel] WARN dispatch still pending; retry worker-settle --dispatch <id> --from-show",
+            );
+            continue;
+          }
+          const res = opened.store.settleDispatch({
+            opHash,
+            dispatchHash,
+            runHash: hashRun(shown.runId),
+            taskHash: hashTask(shown.taskId),
+            ...shown.classified,
+            settledAt: shown.completedAt,
+          });
+          if (res.ok && !res.idempotent) anyNew = true;
+          if (!res.ok)
+            console.error("[orca-otel] WARN skipped settlement: " + res.reason);
+        } catch {
+          console.error("[orca-otel] WARN skipped unverifiable notification");
         }
       }
       if (anyNew) await flushStore(opened.store);
@@ -686,35 +711,26 @@ async function handleCheck(args) {
 }
 
 async function fetchShowRecord(dispatchId, scopeFlags) {
-  const show = await runOrca([
-    "worker-show",
-    "--dispatch",
-    dispatchId,
-    ...scopeFlags,
-    "--full",
-    "--json",
-  ]);
+  const show = await runOrca(
+    [
+      "worker-show",
+      "--dispatch",
+      dispatchId,
+      ...scopeFlags,
+      "--full",
+      "--json",
+    ],
+    { lookup: true },
+  );
   if (show.code !== 0) return;
   const parsed = tryJson(show.stdout);
   const r = parsed?.result;
   if (parsed?.ok !== true || !r || typeof r !== "object") return;
   const d =
     r.dispatch && typeof r.dispatch === "object" ? r.dispatch : undefined;
-  if (d) {
-    if (d.id !== dispatchId) return;
-    if (r.dispatchId != null && r.dispatchId !== dispatchId) return;
-  } else if (r.dispatchId !== dispatchId) {
-    return;
-  }
-  const dRun = firstId(d?.runId, d?.run_id);
-  const rRun = firstId(r.runId, r.run_id);
-  if (dRun && rRun && dRun !== rRun) return;
-  const runId = dRun ?? rRun;
-
-  const dTask = firstId(d?.taskId, d?.task_id);
-  const rTask = firstId(r.taskId, r.task_id);
-  if (dTask && rTask && dTask !== rTask) return;
-  const taskId = dTask ?? rTask;
+  const ids = correlation(r);
+  if (!d || d.id !== dispatchId || ids.dispatchId !== dispatchId) return;
+  const { runId, taskId } = ids;
   if (!runId || !taskId) return;
 
   return {
@@ -728,10 +744,8 @@ async function fetchShowRecord(dispatchId, scopeFlags) {
 }
 
 async function handleTerminate(command, args) {
-  const { wrapper, forwarded, scopeFlags, dispatchArg } = splitWrapperArgs(
-    args,
-    ["--op", "--at"],
-  );
+  const { wrapper, forwarded, scopeFlags, dispatchArg, json } =
+    splitWrapperArgs(args, ["--op", "--at"]);
   const explicitAt = parseTimestamp(wrapper["--at"], "--at");
   const opId = wrapper["--op"];
   if (opId !== undefined && !identifier(opId)) {
@@ -740,9 +754,8 @@ async function handleTerminate(command, args) {
     return;
   }
   const opHash = opId ? hashOp(opId) : undefined;
-  const run = await runOrca([command, ...forwarded]);
-  const measuredAt = explicitAt ?? Date.now();
-  if (run.stdout) process.stdout.write(run.stdout);
+  const run = await runOrca([command, ...forwarded], { capture: json });
+
   if (run.code !== 0) {
     process.exitCode = run.code;
     return;
@@ -757,12 +770,8 @@ async function handleTerminate(command, args) {
     )
       return;
 
-    const dispatchId = firstId(
-      r.dispatchId,
-      r.dispatch?.id,
-      r.worker?.dispatchId,
-      dispatchArg,
-    );
+    const ids = correlation(r);
+    const dispatchId = consistentId(ids.dispatchId, dispatchArg);
     if (!dispatchId) return;
     const opened = openStore();
     if (!opened) return;
@@ -777,14 +786,14 @@ async function handleTerminate(command, args) {
         );
         return;
       }
-      let runId = firstId(r.runId, r.dispatch?.runId, r.run?.id);
-      let taskId = firstId(r.taskId, r.dispatch?.taskId, r.task?.id);
+      let { runId, taskId } = ids;
       let completedAt = parseInstant(
         r.completedAt ?? r.dispatch?.completedAt ?? r.dispatch?.completed_at,
       );
       if (!runId || !taskId || (explicitAt === undefined && !completedAt)) {
         const shown = await fetchShowRecord(dispatchId, scopeFlags);
         if (shown) {
+          if (shown.classified?.outcome !== "cancellation") return;
           if (runId && shown.runId !== runId) {
             console.error(
               "[orca-otel] WARN dispatch settlement rejected: ownership_mismatch",
@@ -808,11 +817,9 @@ async function handleTerminate(command, args) {
         );
         return;
       }
-      const settledAt =
-        explicitAt ??
-        (completedAt && completedAt > bound.dispatchedAt
-          ? completedAt
-          : measuredAt);
+      if (completedAt && explicitAt && completedAt !== explicitAt) return;
+      const settledAt = completedAt ?? explicitAt;
+      if (!settledAt) return;
       const res = opened.store.settleDispatch({
         opHash,
         runHash: hashRun(runId),
@@ -843,6 +850,7 @@ function parseReceiptInput(rawText) {
   const data = tryJson(rawText);
   if (!data || typeof data !== "object" || Array.isArray(data))
     throw Error("Invalid receipt JSON");
+  if (data.ok === false) throw Error("Unsuccessful receipt");
   const rootObj = data.ok === true && data.result ? data.result : data;
   const list = Array.isArray(rootObj.messages)
     ? rootObj.messages
@@ -852,15 +860,16 @@ function parseReceiptInput(rawText) {
         ? rootObj.rows
         : undefined;
   if (list) {
-    const fallbackRunId = firstId(
+    const fallbackRunId = consistentId(
       rootObj.runId,
+      rootObj.run_id,
       rootObj.run?.id,
       rootObj.delivery?.runId,
       rootObj.delivery?.run_id,
     );
     const items = list
       .map((m) => parseCheckMessage(m, fallbackRunId))
-      .filter(Boolean);
+      .filter((item) => item?.outcome);
     if (!items.length)
       throw Error("Receipt contains no terminal worker settlement");
     return items;
@@ -868,20 +877,21 @@ function parseReceiptInput(rawText) {
   if (rootObj.dispatch && typeof rootObj.dispatch === "object") {
     const d = rootObj.dispatch;
     const classified = classifyShowRecord(rootObj);
-    if (!classified) throw Error("Dispatch in receipt is not settled");
+    const at = parseInstant(d.completedAt ?? d.completed_at);
+    if (!classified || !at)
+      throw Error("Missing confirmed settlement or completedAt");
     return [
       {
-        runId: firstId(d.runId, d.run_id),
-        taskId: firstId(d.taskId, d.task_id),
-        dispatchId: firstId(d.id, d.dispatchId),
+        ...correlation(rootObj),
         ...classified,
-        at: parseInstant(d.completedAt ?? d.completed_at),
+        at,
       },
     ];
   }
   if (rootObj.type === "worker_done" || rootObj.type === "escalation") {
     const msg = parseCheckMessage(rootObj);
-    if (!msg) throw Error("Message in receipt is not a terminal settlement");
+    if (!msg?.outcome)
+      throw Error("Message in receipt is not a terminal settlement");
     return [msg];
   }
   const mapped = normalizeOutcome(
@@ -898,9 +908,7 @@ function parseReceiptInput(rawText) {
         : undefined;
   return [
     {
-      runId: firstId(rootObj.runId, rootObj.run_id),
-      taskId: firstId(rootObj.taskId, rootObj.task_id),
-      dispatchId: firstId(rootObj.dispatchId, rootObj.dispatch_id),
+      ...correlation(rootObj),
       ...mapped,
       at,
     },
@@ -928,7 +936,7 @@ async function handleWorkerSettle(args) {
       json: { type: "boolean" },
     },
   });
-  let explicitAt = parseTimestamp(values.at, "--at");
+  const explicitAt = parseTimestamp(values.at, "--at");
   const opId = values.op;
   if (opId !== undefined && !identifier(opId)) {
     console.error("Invalid --op identifier");
@@ -946,9 +954,9 @@ async function handleWorkerSettle(args) {
   }
   const { store } = opened;
   try {
-    const runId = firstId(values.run, values["run-id"]);
-    const taskId = firstId(values.task, values["task-id"]);
-    const dispatchId = firstId(values.dispatch, values["dispatch-id"]);
+    const runId = consistentId(values.run, values["run-id"]);
+    const taskId = consistentId(values.task, values["task-id"]);
+    const dispatchId = consistentId(values.dispatch, values["dispatch-id"]);
     const mapped = values.outcome
       ? normalizeOutcome(values.outcome, values.source)
       : undefined;
@@ -963,15 +971,21 @@ async function handleWorkerSettle(args) {
         values.receipt === "-"
           ? readFileSync(0, "utf8")
           : readFileSync(values.receipt, "utf8");
-      items = parseReceiptInput(rawText).map((item) => ({
-        runId: runId ?? item.runId,
-        taskId: taskId ?? item.taskId,
-        dispatchId: dispatchId ?? item.dispatchId,
-        outcome: mapped?.outcome ?? item.outcome,
-        settlementSource: mapped?.settlementSource ?? item.settlementSource,
-        errorKind: mapped ? mapped.errorKind : item.errorKind,
-        at: explicitAt ?? item.at,
-      }));
+      items = parseReceiptInput(rawText).map((item) => {
+        if (
+          (explicitAt && item.at != null && explicitAt !== item.at) ||
+          (mapped && mapped.outcome !== item.outcome) ||
+          (values.source && values.source !== item.settlementSource)
+        )
+          throw Error("Conflicting receipt fields");
+        return {
+          ...item,
+          runId: consistentId(runId, item.runId),
+          taskId: consistentId(taskId, item.taskId),
+          dispatchId: consistentId(dispatchId, item.dispatchId),
+          at: item.at ?? explicitAt,
+        };
+      });
     } else if (values["from-show"]) {
       if (!dispatchId) {
         console.error("--from-show requires --dispatch <id>");
@@ -1014,8 +1028,8 @@ async function handleWorkerSettle(args) {
       }
       items = [
         {
-          runId: shown.runId,
-          taskId: shown.taskId,
+          runId: consistentId(runId, shown.runId),
+          taskId: consistentId(taskId, shown.taskId),
           dispatchId,
           ...shown.classified,
           at: shown.completedAt,
@@ -1033,7 +1047,6 @@ async function handleWorkerSettle(args) {
       ];
     }
 
-    const settledAtFallback = explicitAt ?? Date.now();
     let anyNew = false;
     let allIdempotent = true;
     let lastDuration = 0;
@@ -1059,7 +1072,7 @@ async function handleWorkerSettle(args) {
         outcome: item.outcome,
         settlementSource: item.settlementSource,
         errorKind: item.errorKind,
-        settledAt: item.at ?? settledAtFallback,
+        settledAt: item.at,
       });
       if (!res.ok) {
         console.error(`Dispatch settlement rejected: ${res.reason}`);
@@ -1214,6 +1227,7 @@ function help() {
 
 Coordinator telemetry commands:
   op-start       Start an explicit coordinator operation root [--at <ms>] [--json]
+  Wrapped commands preserve native output. Pass --json for telemetry.
   worker-start   Run 'orca orchestration worker-start' and bind its receipt [--op <id>]
   check          Run 'orca orchestration check' and settle returned worker_done/escalation items
   worker-stop    Run 'orca orchestration worker-stop' and settle confirmed cancellation

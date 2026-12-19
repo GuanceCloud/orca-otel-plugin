@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import proto from "../node_modules/@opentelemetry/otlp-transformer/build/src/generated/root.js";
+import { diagnostics } from "../src/diagnostics.ts";
 import activate, { deactivate } from "../src/main.ts";
 
 const exec = promisify(execFile);
@@ -44,13 +45,17 @@ const state = existsSync(${JSON.stringify(stateFile)})
   ? JSON.parse(readFileSync(${JSON.stringify(stateFile)}, "utf8"))
   : {};
 const sub = args[1];
-const next = state[sub];
+let next = state[sub];
+const marker=require("node:path").join(require("node:path").dirname(process.argv[1]),"attempt");
+if(next?.once && !existsSync(marker)){appendFileSync(marker,"1");next=next.once;}
 if (!next) {
   console.log(JSON.stringify({ ok: true, result: {} }));
   process.exit(0);
 }
 if (next.stderr) process.stderr.write(next.stderr);
-console.log(JSON.stringify(next.body));
+if (next.delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,next.delay);
+if (next.text) process.stdout.write(next.text);
+else console.log(JSON.stringify(next.body));
 process.exit(next.exit ?? 0);
 `,
     { mode: 0o700 },
@@ -146,7 +151,22 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
           runId,
           taskId,
           dispatchId,
-          status: "ready",
+          state: "outcome_unknown",
+          stage: "turn_start_unobserved",
+        },
+      },
+    },
+    "worker-show": {
+      body: {
+        ok: true,
+        result: {
+          dispatch: {
+            id: dispatchId,
+            runId,
+            taskId,
+            status: "completed",
+            completedAt: 1600,
+          },
         },
       },
     },
@@ -158,7 +178,7 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
             {
               id: "msg_1",
               type: "worker_done",
-              run_id: runId,
+
               body: "PRIVATE REPLY BODY",
               payload: JSON.stringify({
                 dispatchId,
@@ -190,6 +210,7 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
     "current",
     "--agent",
     "codex",
+    "--json",
   ]);
   const wsJson = JSON.parse(ws.stdout);
   assert.equal(wsJson.result.dispatchId, dispatchId);
@@ -207,7 +228,7 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
     "--json",
   ]);
 
-  const chk = await s.runCli(["check", "--at", "1600"]);
+  const chk = await s.runCli(["check", "--json"]);
   assert.equal(JSON.parse(chk.stdout).ok, true);
   assert.equal(s.received.length, 2);
 
@@ -297,6 +318,7 @@ test("strict ownership verification rejects missing op, failed starts, mismatche
   await assert.rejects(
     s.runCli([
       "worker-start",
+      "--json",
       "--environment",
       "local",
       "--spec",
@@ -320,6 +342,7 @@ test("strict ownership verification rejects missing op, failed starts, mismatche
   await assert.rejects(
     s.runCli([
       "worker-start",
+      "--json",
       "--dispatched-at",
       "1100",
       "--spec",
@@ -343,6 +366,7 @@ test("strict ownership verification rejects missing op, failed starts, mismatche
   });
   await s.runCli([
     "worker-start",
+    "--json",
     "--dispatched-at",
     "1200",
     "--spec",
@@ -481,6 +505,7 @@ test("explicit terminations, worker-show reconciliation, receipt piping, and esc
     });
     await s.runCli([
       "worker-start",
+      "--json",
       "--dispatched-at",
       String(1000 + count * 10),
       "--spec",
@@ -509,7 +534,14 @@ test("explicit terminations, worker-show reconciliation, receipt piping, and esc
       },
     },
   });
-  await s.runCli(["worker-stop", "--dispatch", "ctx_a", "--at", "1200"]);
+  await s.runCli([
+    "worker-stop",
+    "--dispatch",
+    "ctx_a",
+    "--json",
+    "--at",
+    "1200",
+  ]);
 
   // 2. worker-abandon
   s.orca.setResponses({
@@ -530,10 +562,32 @@ test("explicit terminations, worker-show reconciliation, receipt piping, and esc
       },
     },
   });
-  await s.runCli(["worker-abandon", "--dispatch", "ctx_b", "--at", "1300"]);
+  await s.runCli([
+    "worker-abandon",
+    "--dispatch",
+    "ctx_b",
+    "--json",
+    "--at",
+    "1300",
+  ]);
 
   // 3. escalation stopReason=exited via check
   s.orca.setResponses({
+    "worker-show": {
+      body: {
+        ok: true,
+        result: {
+          dispatch: {
+            id: "ctx_c",
+            runId: "run_x",
+            taskId: "task_3",
+            status: "failed",
+            stopReason: "exited",
+            completedAt: 1400,
+          },
+        },
+      },
+    },
     check: {
       body: {
         ok: true,
@@ -553,7 +607,7 @@ test("explicit terminations, worker-show reconciliation, receipt piping, and esc
       },
     },
   });
-  await s.runCli(["check", "--at", "1400"]);
+  await s.runCli(["check", "--json", "--at", "1400"]);
 
   // 4. worker-settle --from-show
   s.orca.setResponses({
@@ -615,6 +669,7 @@ test("HTTP 503 retries only failed signal via flush and shares SQLite queue with
   await s.runCli(["op-start", "--at", "1000"]);
   await s.runCli([
     "worker-start",
+    "--json",
     "--dispatched-at",
     "1100",
     "--spec",
@@ -717,6 +772,7 @@ test("disabled configuration passes through without requiring op-start or touchi
   });
   const ws = await s.runCli([
     "worker-start",
+    "--json",
     "--spec",
     "x",
     "--agent",
@@ -799,6 +855,7 @@ process.exit(next.exit ?? 0);
 
   await s.runCli([
     "worker-start",
+    "--json",
     "--dispatched-at",
     String(startMs),
     "--item",
@@ -931,6 +988,7 @@ process.exit(next.exit ?? 0);
     });
     await s.runCli([
       "worker-start",
+      "--json",
       "--dispatched-at",
       String(startMs),
       "--spec",
@@ -992,6 +1050,7 @@ process.exit(next.exit ?? 0);
   });
   await s.runCli([
     "worker-start",
+    "--json",
     "--dispatched-at",
     String(startMs),
     "--spec",
@@ -1054,6 +1113,7 @@ test("worker-start forwards --item, never re-dispatches, and stays fail-open on 
   writeFileSync(s.dbPath, "not-a-sqlite-db");
   const ws = await s.runCli([
     "worker-start",
+    "--json",
     "--item",
     "42",
     "--spec",
@@ -1066,12 +1126,338 @@ test("worker-start forwards --item, never re-dispatches, and stays fail-open on 
   assert.deepEqual(s.orca.calls()[0], [
     "orchestration",
     "worker-start",
+    "--json",
     "--item",
     "42",
     "--spec",
     "PRIVATE",
     "--agent",
     "codex",
+  ]);
+});
+
+const ids = { runId: "run_a", taskId: "task_a", dispatchId: "ctx_a" };
+const start = { "worker-start": { body: { ok: true, result: ids } } };
+const manual = [
+  "worker-settle",
+  "--run",
+  "run_a",
+  "--task",
+  "task_a",
+  "--dispatch",
+  "ctx_a",
+  "--outcome",
+  "succeeded",
+  "--json",
+];
+test("late settlement survives close and timestamp-free replay", async (t) => {
+  const s = await setupSandbox(t);
+  s.orca.setResponses(start);
+  await s.runCli(["op-start", "--at", "100"]);
+  await s.runCli(["worker-start", "--json", "--dispatched-at", "200"]);
+  await s.runCli(["op-end", "--at", "300", "--allow-pending"]);
+  const first = JSON.parse((await s.runCli(manual)).stdout);
+  const replay = JSON.parse((await s.runCli(manual)).stdout);
+  assert.equal(replay.idempotent, true);
+  assert.equal(replay.durationMs, first.durationMs);
+  await assert.rejects(s.runCli([...manual, "--at", "400"]));
+  assert.equal(s.received.length, 4);
+  const spans = s.received
+    .filter((r) => r.url.endsWith("traces"))
+    .map((r) => decodeTrace(r.body)[0].scopeSpans[0].spans[0]);
+  assert.equal(
+    spans.find((x) => !x.parentSpanId?.length).endTimeUnixNano.toString(),
+    "300000000",
+  );
+  assert.equal(
+    spans.find((x) => x.parentSpanId?.length).endTimeUnixNano.toString(),
+    String(BigInt(first.durationMs + 200) * 1000000n),
+  );
+});
+test("native text, flags, separator and stderr survive untouched", async (t) => {
+  const s = await setupSandbox(t);
+  s.orca.setResponses({
+    check: { text: "native text", stderr: "native warning" },
+  });
+  const r = await s.runCli([
+    "check",
+    "--retry-request",
+    "--at=123",
+    "--environment",
+    "local",
+    "--",
+    "--op",
+    "v",
+  ]);
+  assert.equal(r.stdout, "native text");
+  assert.match(r.stderr, /native warning/);
+  assert.deepEqual(s.orca.calls(), [
+    [
+      "orchestration",
+      "check",
+      "--retry-request",
+      "--environment",
+      "local",
+      "--",
+      "--op",
+      "v",
+    ],
+  ]);
+});
+
+test("implicit selection is frozen through dispatch, overlap and close", async (t) => {
+  const s = await setupSandbox(t);
+  const open = async (env = s.env) =>
+    JSON.parse(
+      (await s.runCli(["op-start", "--at", "100", "--json"], { env })).stdout,
+    ).opId;
+  const first = await open();
+  s.orca.setResponses({
+    "worker-start": { ...start["worker-start"], delay: 2500 },
+  });
+  const pending = s.runCli([
+    "worker-start",
+    "--json",
+    "--dispatched-at",
+    "200",
+  ]);
+  for (let i = 0; i < 200 && !s.orca.calls().length; i++) await delay(20);
+  assert.equal(s.orca.calls().length, 1);
+  await assert.rejects(
+    s.runCli(["op-end", "--op", first, "--allow-pending"]),
+    (e) => e.stderr.includes("dispatch_in_progress"),
+  );
+  const second = await open();
+  await pending;
+  await assert.rejects(s.runCli(["worker-start", "--json"]));
+  await assert.rejects(s.runCli(["op-end"]));
+  await assert.rejects(s.runCli([...manual, "--op", second, "--at", "300"]));
+  await s.runCli([...manual, "--op", first, "--at", "300"]);
+  const env = { ...s.env, ORCA_TERMINAL_HANDLE: "" };
+  const third = await open(env);
+  await assert.rejects(s.runCli(["worker-start", "--json"], { env }));
+  await s.runCli(["op-end", "--op", third], { env });
+  s.orca.setResponses({
+    "worker-start": {
+      body: { ok: true, result: { ...ids, dispatchId: "ctx_b" } },
+    },
+  });
+  await s.runCli([
+    "worker-start",
+    "--retry-request",
+    "--op=" + second,
+    "--environment=local",
+    "--spec",
+    "--op",
     "--json",
   ]);
+  assert.deepEqual(s.orca.calls().at(-1).slice(2), [
+    "--retry-request",
+    "--environment=local",
+    "--spec",
+    "--op",
+    "--json",
+  ]);
+  await assert.rejects(s.runCli(["op-end", "--op", second]), (e) =>
+    e.stderr.includes("pending_dispatches"),
+  );
+  await s.runCli(["op-end", "--op", first]);
+});
+
+test("check retries only targeted reads and never trusts lost, mismatched or duplicate notifications", async (t) => {
+  const s = await setupSandbox(t);
+  s.orca.setResponses(start);
+  await s.runCli(["op-start", "--at", "100"]);
+  await s.runCli(["worker-start", "--json", "--dispatched-at", "200"]);
+  const msg = {
+    type: "worker_done",
+    taskId: ids.taskId,
+    dispatchId: ids.dispatchId,
+    outcome: "succeeded",
+  };
+  const show = {
+    id: ids.dispatchId,
+    runId: ids.runId,
+    taskId: ids.taskId,
+    status: "completed",
+    completedAt: 400,
+  };
+  const check = {
+    body: {
+      ok: true,
+      result: { messages: [{ ...msg, dispatchId: "ctx_foreign" }, msg, msg] },
+    },
+  };
+  const run = () =>
+    s.runCli([
+      "check",
+      "--json",
+      "--retry-request",
+      "request_1",
+      "--environment=local",
+    ]);
+  for (const patch of [
+    { status: "failed", stopReason: "lost" },
+    { taskId: "task_wrong" },
+    { runId: "run_wrong" },
+    { id: "ctx_wrong" },
+    { completedAt: null },
+    { status: "running" },
+  ]) {
+    s.orca.setResponses({
+      check: patch.stopReason
+        ? {
+            body: {
+              ok: true,
+              result: {
+                messages: [{ ...msg, type: "escalation", outcome: undefined }],
+              },
+            },
+          }
+        : check,
+      "worker-show": {
+        body: { ok: true, result: { dispatch: { ...show, ...patch } } },
+      },
+    });
+    await run();
+    assert.equal(s.received.length, 0);
+  }
+  s.orca.setResponses({
+    check,
+    "worker-show": {
+      once: { exit: 1, stderr: "PRIVATE" },
+      body: { ok: true, result: { dispatch: show } },
+    },
+  });
+  const before = s.orca.calls().length;
+  const r = await run();
+  assert.deepEqual(JSON.parse(r.stdout), check.body);
+  assert(!r.stderr.includes("PRIVATE"));
+  assert.deepEqual(
+    s.orca
+      .calls()
+      .slice(before)
+      .map((x) => x[1]),
+    ["check", "worker-show", "worker-show"],
+  );
+  assert.deepEqual(s.orca.calls().at(-1).slice(2), [
+    "--dispatch",
+    "ctx_a",
+    "--environment=local",
+    "--full",
+    "--json",
+  ]);
+  await run();
+  assert.equal(s.orca.calls().at(-1)[1], "check");
+  assert.equal(s.received.length, 2);
+});
+
+test("diagnostic source is allowlisted", () => {
+  const logs = [];
+  const diag = diagnostics({ log: (line) => logs.push(line) });
+  const hash = "b".repeat(64);
+  for (const kind of [
+    "pane_activity",
+    "coordinator_operation",
+    "worker_dispatch",
+    "PRIVATE",
+  ]) {
+    const meta =
+      kind === "pane_activity"
+        ? null
+        : JSON.stringify({
+            kind,
+            opHash: hash,
+            runHash: hash,
+            taskHash: hash,
+            dispatchHash: hash,
+            settlementSource: "worker_done",
+          });
+    diag.delivery(
+      { meta, signal: "traces", tries: 0, pane: "PRIVATE", start: 1 },
+      { kind: "accepted" },
+      0,
+    );
+  }
+  assert.deepEqual(
+    logs.map((x) => x.split("source=")[1]),
+    ["pane_activity", "coordinator_operation", "worker_dispatch", "unknown"],
+  );
+  assert(!logs.join("").includes("PRIVATE"));
+});
+
+test("only complete non-conflicting starts can bind, text stays native", async (t) => {
+  const s = await setupSandbox(t);
+  await s.runCli(["op-start", "--at", "100"]);
+  for (const patch of [
+    { failedStage: "turn_start_unobserved" },
+    { state: "failed" },
+    { state: "outcome_unknown", stage: "remote_attach" },
+    { runId: null },
+    { dispatch: { taskId: "other" } },
+  ]) {
+    s.orca.setResponses({
+      "worker-start": { body: { ok: true, result: { ...ids, ...patch } } },
+    });
+    await s.runCli(["worker-start", "--json"]);
+  }
+  s.orca.setResponses({
+    "worker-start": { text: "started\n", stderr: "notice\n", exit: 17 },
+  });
+  await assert.rejects(
+    s.runCli([
+      "worker-start",
+      "--spec=--op",
+      "--retry-request=abc",
+      "--",
+      "--json",
+    ]),
+    (e) => e.code === 17 && e.stdout === "started\n" && e.stderr === "notice\n",
+  );
+  assert.equal(s.orca.calls().length, 6);
+  await s.runCli(["op-end"]);
+});
+
+test("concurrent delivery replays only the failed trace after restart", async (t) => {
+  const s = await setupSandbox(t, (_req, res, n) => {
+    if (n === 1) res.statusCode = 503;
+    res.end();
+  });
+  s.orca.setResponses(start);
+  await s.runCli(["op-start", "--at", "100"]);
+  await s.runCli(["worker-start", "--json", "--dispatched-at", "200"]);
+  const results = await Promise.all([s.runCli(manual), s.runCli(manual)]);
+  assert.deepEqual(results.map((r) => JSON.parse(r.stdout).idempotent).sort(), [
+    false,
+    true,
+  ]);
+  const db = new DatabaseSync(s.dbPath);
+  db.exec("UPDATE jobs SET due=0");
+  db.close();
+  await s.runCli(["flush"]);
+  await s.runCli(manual);
+  await s.runCli(["flush"]);
+  assert.deepEqual(
+    s.received.map((x) => x.url),
+    ["/v1/traces", "/v1/metrics", "/v1/traces"],
+  );
+  assert.deepEqual(s.received[0].body, s.received[2].body);
+});
+
+test("a dead wrapper reservation cannot prevent close after restart", async (t) => {
+  const s = await setupSandbox(t);
+  const launched = execFile(
+    process.execPath,
+    [cliEntry, "op-start", "--json"],
+    { env: s.env },
+  );
+  const [code] = await once(launched, "close");
+  assert.equal(code, 0);
+  const db = new DatabaseSync(s.dbPath);
+  db.prepare(
+    "INSERT INTO coord_starts SELECT 'orphan', op_key, ? FROM coord_ops",
+  ).run(launched.pid);
+  db.close();
+  await s.runCli(["op-end"]);
+  assert.equal(s.received.length, 2);
 });
