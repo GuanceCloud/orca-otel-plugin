@@ -1,18 +1,57 @@
-import type { Dispatch } from "./dispatch.ts";
+import type { Hint } from "./hooks.ts";
+import { executor, type Observation } from "./source.ts";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import type { Change, Interval } from "./activity.ts";
 import type { Signal } from "./export.ts";
 
 const retention = 7 * 86400000;
+const maxTimestamp = 18446744073709;
 export const maxRetries = 3;
+export type CoordinatorOutcome = "success" | "failure" | "cancellation";
+export type SettlementSource =
+  | "worker_done"
+  | "worker_stop"
+  | "worker_abandon"
+  | "escalation"
+  | "termination";
+export type JobMeta =
+  | {
+      kind: "coordinator_operation";
+      opHash: string;
+      errorKind?: string;
+    }
+  | {
+      kind: "worker_dispatch";
+      opHash: string;
+      runHash: string;
+      taskHash: string;
+      dispatchHash: string;
+      settlementSource: SettlementSource;
+      errorKind?: string;
+    };
 export type Job = Interval & {
-  worker?: Dispatch["worker"];
   executor?: string;
+  task?: string;
+  launched?: number;
+  inputKind?: string;
+  meta?: string | null;
   signal: Signal;
   tries: number;
   owner: string;
 };
+const validTime = (value: number) =>
+  Number.isSafeInteger(value) && value > 0 && value <= maxTimestamp;
+const validHash = (value: string) => /^[a-f0-9]{64}$/.test(value);
+const validOutcome = (value: unknown): value is CoordinatorOutcome =>
+  value === "success" || value === "failure" || value === "cancellation";
+const validSource = (value: unknown): value is SettlementSource =>
+  value === "worker_done" ||
+  value === "worker_stop" ||
+  value === "worker_abandon" ||
+  value === "escalation" ||
+  value === "termination";
+
 export class Store {
   db: DatabaseSync;
   private prefix: string;
@@ -21,33 +60,50 @@ export class Store {
 
     this.db = new DatabaseSync(file);
     this.db.exec(`
-  PRAGMA busy_timeout=150;
-  PRAGMA secure_delete=ON;
+  PRAGMA busy_timeout=2000; PRAGMA secure_delete=ON;
   CREATE TABLE IF NOT EXISTS panes(pane TEXT PRIMARY KEY, last INTEGER, start INTEGER, touched INTEGER);
   CREATE TABLE IF NOT EXISTS jobs(pane TEXT,start INTEGER,end INTEGER,outcome TEXT,signal TEXT,
     tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0, owner TEXT, created INTEGER,
     PRIMARY KEY(pane,start,signal));
-  CREATE TABLE IF NOT EXISTS dispatches(id TEXT PRIMARY KEY,trace TEXT,span TEXT);
   CREATE INDEX IF NOT EXISTS due_idx ON jobs(due);
+  CREATE TABLE IF NOT EXISTS coord_ops(op_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL, caller_hash TEXT NOT NULL,
+    started_at INTEGER NOT NULL, ended_at INTEGER, max_child_end INTEGER, status TEXT NOT NULL,
+    outcome TEXT, touched INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS coord_active_ops(caller_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS coord_dispatches(dispatch_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL,
+    run_hash TEXT NOT NULL, task_hash TEXT NOT NULL, dispatch_hash TEXT NOT NULL,
+    dispatched_at INTEGER NOT NULL, settled_at INTEGER, status TEXT NOT NULL,
+    outcome TEXT, settlement_source TEXT, error_kind TEXT, touched INTEGER NOT NULL);
   `);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (
-        !this.db
-          .prepare(
-            "SELECT 1 FROM pragma_table_info('jobs') WHERE name='executor'",
-          )
-          .get()
-      )
-        this.db.exec("ALTER TABLE jobs ADD COLUMN executor TEXT");
-      if (
-        !this.db
-          .prepare(
-            "SELECT 1 FROM pragma_table_info('jobs') WHERE name='dispatch'",
-          )
-          .get()
-      )
-        this.db.exec("ALTER TABLE jobs ADD COLUMN dispatch TEXT");
+      for (const table of ["panes", "jobs"]) {
+        const columns = this.db
+          .prepare("SELECT name FROM pragma_table_info(?)")
+          .all(table);
+        const additions = [
+          "executor",
+          "task",
+          "inputKind",
+          "launched",
+          table === "jobs" ? "dispatch" : "state",
+          ...(table === "jobs" ? ["meta"] : []),
+        ];
+        for (const name of additions)
+          if (!columns.some((column) => column.name === name))
+            this.db.exec(
+              "ALTER TABLE " +
+                table +
+                " ADD COLUMN " +
+                name +
+                (name === "launched" ? " INTEGER" : " TEXT"),
+            );
+      }
+      // Legacy dispatch payloads may contain task text. Erase the entire
+      // payload but keep a non-null tombstone so no pane can claim it.
+      this.db.exec(
+        "UPDATE jobs SET dispatch='{}' WHERE dispatch IS NOT NULL AND dispatch<>'{}'",
+      );
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -59,74 +115,42 @@ export class Store {
     const before = Date.now() - retention;
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
-  }
-  dispatched(id: string) {
-    return this.db
-      .prepare(
-        "SELECT trace AS traceId,span AS spanId FROM dispatches WHERE id=?",
-      )
-      .get(this.prefix + id) as { traceId: string; spanId: string } | undefined;
-  }
-  enqueue(d: Dispatch) {
-    const id = this.prefix + d.pane;
-    const db = this.db;
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const inserted = db
-        .prepare("INSERT OR IGNORE INTO dispatches VALUES(?,?,?)")
-        .run(id, d.worker.traceId, d.worker.spanId);
-      if (inserted.changes) {
-        const insert = db.prepare(
-          "INSERT INTO jobs(pane,start,end,outcome,signal,created,dispatch) VALUES(?,?,?,?,?,?,?)",
-        );
-        for (const signal of ["traces", "metrics"]) {
-          const worker =
-            signal === "traces"
-              ? d.worker
-              : { ...d.worker, input: undefined, output: undefined };
-          insert.run(
-            id,
-            d.start,
-            d.end,
-            d.outcome,
-            signal,
-            Date.now(),
-            JSON.stringify(worker),
-          );
-        }
-      }
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-  }
-  stripContent(allowedScope?: string) {
+    this.db.prepare("DELETE FROM coord_ops WHERE touched<?").run(before);
     this.db
-      .prepare(
-        `UPDATE jobs SET dispatch=json_remove(dispatch,'$.input','$.output')
-         WHERE dispatch IS NOT NULL AND (? IS NULL OR substr(pane,1,instr(pane,':')-1)<>?)
-         AND (json_type(dispatch,'$.input') IS NOT NULL OR json_type(dispatch,'$.output') IS NOT NULL)`,
-      )
-      .run(allowedScope ?? null, allowedScope ?? null);
+      .prepare("DELETE FROM coord_active_ops WHERE updated_at<?")
+      .run(before);
+    this.db.prepare("DELETE FROM coord_dispatches WHERE touched<?").run(before);
   }
-  record(change: Change, resolving = false) {
+  record(change: Change, resolving = false, hint?: Hint) {
     let queued: number | undefined;
+    let accepted = false;
     const e = { ...change, pane: this.prefix + change.pane };
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
     try {
       const previous = db
-        .prepare("SELECT last,start FROM panes WHERE pane=?")
-        .get(e.pane) as { last: number; start: number | null } | undefined;
+        .prepare("SELECT * FROM panes WHERE pane=?")
+        .get(e.pane) as
+        | {
+            last: number;
+            start: number | null;
+            executor: string | null;
+            task: string | null;
+            inputKind: string | null;
+            launched: number | null;
+          }
+        | undefined;
       if (!previous || e.at > previous.last) {
+        accepted = true;
         let start = previous?.start ?? null;
-        if (e.state === "working") start ??= e.at;
+        if (e.state === "working") {
+          start ??= e.at;
+        }
         if (e.state === "done") {
           if (start && e.outcome) {
-            queued = start;
+            if (resolving && !previous?.executor) queued = start;
             const insert = db.prepare(
-              "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due) VALUES (?,?,?,?,?,?,?)",
+              "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,executor,task,inputKind,launched) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             );
             for (const signal of ["traces", "metrics"])
               insert.run(
@@ -136,24 +160,56 @@ export class Store {
                 e.outcome,
                 signal,
                 Date.now(),
-                resolving ? Date.now() + 150 : 0,
+                queued ? Date.now() + 150 : 0,
+                previous?.executor ?? null,
+                previous?.task ?? null,
+                previous?.inputKind ?? null,
+                previous?.launched ?? null,
               );
           }
           start = null;
         }
-        db.prepare("INSERT OR REPLACE INTO panes VALUES(?,?,?,?)").run(
+        const ongoing = start && previous?.start ? previous : undefined;
+        db.prepare(
+          "INSERT OR REPLACE INTO panes(pane,last,start,touched,state,executor,task,inputKind,launched) VALUES(?,?,?,?,?,?,?,?,?)",
+        ).run(
           e.pane,
           e.at,
           start,
           Date.now(),
+          e.state,
+          ongoing?.executor ?? null,
+          ongoing?.task ?? null,
+          ongoing ? ongoing.inputKind : (hint?.inputKind ?? null),
+          ongoing ? ongoing.launched : hint?.launched ? 1 : null,
         );
       }
       db.exec("COMMIT");
-      return queued;
     } catch (err) {
       db.exec("ROLLBACK");
       throw err;
     }
+    return accepted ? { lookupStart: queued } : undefined;
+  }
+  active(pane: string, at: number) {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM panes WHERE pane=? AND last=? AND start IS NOT NULL AND state='working'",
+      )
+      .get(this.prefix + pane, at);
+  }
+  // A late snapshot cannot change a queued interval or a reused pane.
+  sample(pane: string, at: number, type: string, task?: Observation) {
+    const agent = executor(type);
+    const value = agent === "unknown" ? null : agent;
+    this.db
+      .prepare(
+        `UPDATE panes SET
+        executor=CASE WHEN executor IS NOT NULL AND executor<>? THEN 'unknown' ELSE COALESCE(executor,?) END,
+        task=CASE WHEN task IS NOT NULL AND task<>? THEN 'unknown' ELSE COALESCE(task,?) END
+        WHERE pane=? AND last=? AND start IS NOT NULL AND state='working'`,
+      )
+      .run(value, value, task ?? null, task ?? null, this.prefix + pane, at);
   }
   // Never relabel a pair after either job could have been claimed.
   identify(pane: string, start: number, executor: string) {
@@ -169,16 +225,12 @@ export class Store {
     const job = this.db
       .prepare(
         `UPDATE jobs SET owner=?,due=? WHERE rowid=(
-    SELECT rowid FROM jobs WHERE (due<=? OR (tries>${maxRetries} AND owner IS NULL)) AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
+    SELECT rowid FROM jobs WHERE dispatch IS NULL AND (due<=? OR (tries>${maxRetries} AND owner IS NULL)) AND substr(pane,1,?)=? ORDER BY due,rowid LIMIT 1
   ) RETURNING *`,
       )
       .get(randomUUID(), now + 30000, now, this.prefix.length, this.prefix) as
       Job | undefined;
-    if (job) {
-      job.pane = job.pane.slice(this.prefix.length);
-      const raw = (job as Job & { dispatch?: string }).dispatch;
-      if (raw) job.worker = JSON.parse(raw);
-    }
+    if (job) job.pane = job.pane.slice(this.prefix.length);
     return job;
   }
   finish(job: Job, terminal: boolean) {
@@ -193,5 +245,481 @@ export class Store {
       .prepare("UPDATE jobs SET owner=NULL,tries=tries+1,due=? WHERE owner=?")
       .run(Date.now() + delay, job.owner);
     return result.changes ? delay : undefined;
+  }
+
+  startOperation(input: {
+    opHash: string;
+    callerHash: string;
+    startedAt: number;
+  }) {
+    const { opHash, callerHash, startedAt } = input;
+    if (!validHash(opHash) || !validHash(callerHash) || !validTime(startedAt))
+      return { ok: false as const, reason: "invalid_input" as const };
+    const db = this.db;
+    const now = Date.now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = db
+        .prepare("SELECT 1 FROM coord_ops WHERE op_key=?")
+        .get(this.prefix + opHash);
+      if (existing) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "duplicate_operation" as const };
+      }
+      db.prepare(
+        "INSERT INTO coord_ops(op_key,op_hash,caller_hash,started_at,status,touched) VALUES(?,?,?,?,?,?)",
+      ).run(this.prefix + opHash, opHash, callerHash, startedAt, "open", now);
+      db.prepare(
+        "INSERT OR REPLACE INTO coord_active_ops(caller_key,op_hash,updated_at) VALUES(?,?,?)",
+      ).run(this.prefix + callerHash, opHash, now);
+      db.exec("COMMIT");
+      return { ok: true as const, opHash, startedAt };
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  activeOperation(callerHash: string) {
+    if (!validHash(callerHash)) return;
+    const row = this.db
+      .prepare(
+        `SELECT o.op_hash AS opHash, o.started_at AS startedAt
+         FROM coord_active_ops a
+         JOIN coord_ops o ON o.op_key = ?
+         WHERE a.caller_key = ? AND o.status = 'open'`,
+      )
+      .get(
+        this.prefix +
+          (
+            this.db
+              .prepare(
+                "SELECT op_hash FROM coord_active_ops WHERE caller_key=?",
+              )
+              .get(this.prefix + callerHash) as { op_hash: string } | undefined
+          )?.op_hash,
+        this.prefix + callerHash,
+      ) as { opHash: string; startedAt: number } | undefined;
+    return row;
+  }
+
+  hasBoundDispatch(dispatchHash: string, opHash?: string) {
+    if (
+      !validHash(dispatchHash) ||
+      (opHash !== undefined && !validHash(opHash))
+    )
+      return { ok: false as const, reason: "invalid_input" as const };
+    const row = this.db
+      .prepare(
+        "SELECT op_hash AS opHash, status, dispatched_at AS dispatchedAt FROM coord_dispatches WHERE dispatch_key=?",
+      )
+      .get(this.prefix + dispatchHash) as
+      { opHash: string; status: string; dispatchedAt: number } | undefined;
+    if (!row)
+      return { ok: false as const, reason: "unknown_dispatch" as const };
+    if (opHash !== undefined && row.opHash !== opHash)
+      return { ok: false as const, reason: "operation_mismatch" as const };
+    return { ok: true as const, ...row };
+  }
+
+  bindDispatch(input: {
+    opHash?: string;
+    callerHash: string;
+    runHash: string;
+    taskHash: string;
+    dispatchHash: string;
+    dispatchedAt: number;
+  }) {
+    const { callerHash, runHash, taskHash, dispatchHash, dispatchedAt } = input;
+    if (
+      (input.opHash !== undefined && !validHash(input.opHash)) ||
+      !validHash(callerHash) ||
+      !validHash(runHash) ||
+      !validHash(taskHash) ||
+      !validHash(dispatchHash) ||
+      !validTime(dispatchedAt)
+    )
+      return { ok: false as const, reason: "invalid_input" as const };
+    const db = this.db;
+    const now = Date.now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const opHash =
+        input.opHash ??
+        (
+          db
+            .prepare("SELECT op_hash FROM coord_active_ops WHERE caller_key=?")
+            .get(this.prefix + callerHash) as { op_hash: string } | undefined
+        )?.op_hash;
+      if (!opHash) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "no_active_operation" as const };
+      }
+      const op = db
+        .prepare("SELECT started_at, status FROM coord_ops WHERE op_key=?")
+        .get(this.prefix + opHash) as
+        { started_at: number; status: string } | undefined;
+      if (!op) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "unknown_operation" as const };
+      }
+      if (op.status !== "open") {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "operation_closed" as const };
+      }
+      if (dispatchedAt < op.started_at) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "invalid_timing" as const };
+      }
+      const existing = db
+        .prepare("SELECT 1 FROM coord_dispatches WHERE dispatch_key=?")
+        .get(this.prefix + dispatchHash);
+      if (existing) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "duplicate_dispatch" as const };
+      }
+      db.prepare(
+        `INSERT INTO coord_dispatches(
+          dispatch_key,op_hash,run_hash,task_hash,dispatch_hash,dispatched_at,status,touched
+        ) VALUES(?,?,?,?,?,?,?,?)`,
+      ).run(
+        this.prefix + dispatchHash,
+        opHash,
+        runHash,
+        taskHash,
+        dispatchHash,
+        dispatchedAt,
+        "pending",
+        now,
+      );
+      db.prepare("UPDATE coord_ops SET touched=? WHERE op_key=?").run(
+        now,
+        this.prefix + opHash,
+      );
+      db.exec("COMMIT");
+      return { ok: true as const, opHash };
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  settleDispatch(input: {
+    opHash?: string;
+    runHash: string;
+    taskHash: string;
+    dispatchHash: string;
+    outcome: CoordinatorOutcome;
+    settlementSource: SettlementSource;
+    errorKind?: string;
+    settledAt: number;
+    allowIdempotentReplay?: boolean;
+  }) {
+    const {
+      runHash,
+      taskHash,
+      dispatchHash,
+      outcome,
+      settlementSource,
+      errorKind,
+      settledAt,
+      allowIdempotentReplay,
+    } = input;
+    if (
+      (input.opHash !== undefined && !validHash(input.opHash)) ||
+      !validHash(runHash) ||
+      !validHash(taskHash) ||
+      !validHash(dispatchHash) ||
+      !validOutcome(outcome) ||
+      !validSource(settlementSource) ||
+      (errorKind !== undefined && !/^[a-z][a-z0-9_]{0,31}$/.test(errorKind)) ||
+      !validTime(settledAt)
+    )
+      return { ok: false as const, reason: "invalid_input" as const };
+    const db = this.db;
+    const now = Date.now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = db
+        .prepare("SELECT * FROM coord_dispatches WHERE dispatch_key=?")
+        .get(this.prefix + dispatchHash) as
+        | {
+            op_hash: string;
+            run_hash: string;
+            task_hash: string;
+            dispatched_at: number;
+            settled_at: number | null;
+            status: string;
+            outcome: string | null;
+            settlement_source: string | null;
+            error_kind: string | null;
+          }
+        | undefined;
+      if (!row) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "unknown_dispatch" as const };
+      }
+      if (row.run_hash !== runHash || row.task_hash !== taskHash) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "ownership_mismatch" as const };
+      }
+      if (input.opHash !== undefined && row.op_hash !== input.opHash) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "operation_mismatch" as const };
+      }
+      if (row.status === "settled") {
+        const samePayload =
+          row.outcome === outcome &&
+          row.settlement_source === settlementSource &&
+          (row.error_kind ?? undefined) === errorKind;
+        if (
+          samePayload &&
+          (allowIdempotentReplay || row.settled_at === settledAt)
+        ) {
+          db.exec("COMMIT");
+          return {
+            ok: true as const,
+            idempotent: true as const,
+            opHash: row.op_hash,
+            durationMs: (row.settled_at ?? settledAt) - row.dispatched_at,
+          };
+        }
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "already_settled" as const };
+      }
+      if (settledAt <= row.dispatched_at) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "invalid_timing" as const };
+      }
+      const op = db
+        .prepare(
+          "SELECT started_at, ended_at, status FROM coord_ops WHERE op_key=?",
+        )
+        .get(this.prefix + row.op_hash) as
+        | { started_at: number; ended_at: number | null; status: string }
+        | undefined;
+      if (!op || row.dispatched_at < op.started_at) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "unknown_operation" as const };
+      }
+      if (
+        op.status === "closed" &&
+        (op.ended_at == null || settledAt > op.ended_at)
+      ) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "operation_closed" as const };
+      }
+      db.prepare(
+        `UPDATE coord_dispatches
+         SET status='settled', outcome=?, settlement_source=?, error_kind=?, settled_at=?, touched=?
+         WHERE dispatch_key=?`,
+      ).run(
+        outcome,
+        settlementSource,
+        errorKind ?? null,
+        settledAt,
+        now,
+        this.prefix + dispatchHash,
+      );
+      db.prepare(
+        `UPDATE coord_ops
+         SET max_child_end=MAX(COALESCE(max_child_end, 0), ?), touched=?
+         WHERE op_key=?`,
+      ).run(settledAt, now, this.prefix + row.op_hash);
+      const meta: JobMeta = {
+        kind: "worker_dispatch",
+        opHash: row.op_hash,
+        runHash,
+        taskHash,
+        dispatchHash,
+        settlementSource,
+        ...(errorKind ? { errorKind } : {}),
+      };
+      const insert = db.prepare(
+        "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,meta) VALUES(?,?,?,?,?,?,?,?)",
+      );
+      const metaJson = JSON.stringify(meta);
+      for (const signal of ["traces", "metrics"] as const)
+        insert.run(
+          this.prefix + "wd:" + dispatchHash,
+          row.dispatched_at,
+          settledAt,
+          outcome,
+          signal,
+          now,
+          0,
+          metaJson,
+        );
+      db.exec("COMMIT");
+      return {
+        ok: true as const,
+        idempotent: false as const,
+        opHash: row.op_hash,
+        durationMs: settledAt - row.dispatched_at,
+      };
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  endOperation(input: {
+    opHash?: string;
+    callerHash: string;
+    outcome: CoordinatorOutcome;
+    endedAt?: number;
+    allowPending?: boolean;
+  }) {
+    const { callerHash, outcome, allowPending } = input;
+    if (
+      (input.opHash !== undefined && !validHash(input.opHash)) ||
+      !validHash(callerHash) ||
+      !validOutcome(outcome) ||
+      (input.endedAt !== undefined && !validTime(input.endedAt))
+    )
+      return { ok: false as const, reason: "invalid_input" as const };
+    const db = this.db;
+    const now = Date.now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const opHash =
+        input.opHash ??
+        (
+          db
+            .prepare("SELECT op_hash FROM coord_active_ops WHERE caller_key=?")
+            .get(this.prefix + callerHash) as { op_hash: string } | undefined
+        )?.op_hash;
+      if (!opHash) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "no_active_operation" as const };
+      }
+      const op = db
+        .prepare(
+          "SELECT started_at, ended_at, max_child_end, status, outcome FROM coord_ops WHERE op_key=?",
+        )
+        .get(this.prefix + opHash) as
+        | {
+            started_at: number;
+            ended_at: number | null;
+            max_child_end: number | null;
+            status: string;
+            outcome: string | null;
+          }
+        | undefined;
+      if (!op) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "unknown_operation" as const };
+      }
+      const endedAt =
+        input.endedAt ??
+        Math.max(now, op.max_child_end ?? 0, op.started_at + 1);
+      if (op.status === "closed") {
+        if (
+          op.outcome === outcome &&
+          (input.endedAt === undefined || op.ended_at === input.endedAt)
+        ) {
+          db.exec("COMMIT");
+          return {
+            ok: true as const,
+            idempotent: true as const,
+            opHash,
+            durationMs: (op.ended_at ?? endedAt) - op.started_at,
+            pendingCount: 0,
+          };
+        }
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "already_closed" as const };
+      }
+      const pendingCount = (
+        db
+          .prepare(
+            "SELECT count(*) AS n FROM coord_dispatches WHERE substr(dispatch_key,1,?)=? AND op_hash=? AND status='pending'",
+          )
+          .get(this.prefix.length, this.prefix, opHash) as { n: number }
+      ).n;
+      if (pendingCount > 0 && !allowPending) {
+        db.exec("ROLLBACK");
+        return {
+          ok: false as const,
+          reason: "pending_dispatches" as const,
+          pendingCount,
+        };
+      }
+      if (
+        endedAt <= op.started_at ||
+        (op.max_child_end != null && endedAt < op.max_child_end)
+      ) {
+        db.exec("ROLLBACK");
+        return { ok: false as const, reason: "invalid_timing" as const };
+      }
+      db.prepare(
+        "UPDATE coord_ops SET status='closed', outcome=?, ended_at=?, touched=? WHERE op_key=?",
+      ).run(outcome, endedAt, now, this.prefix + opHash);
+      db.prepare(
+        "DELETE FROM coord_active_ops WHERE substr(caller_key,1,?)=? AND op_hash=?",
+      ).run(this.prefix.length, this.prefix, opHash);
+      const meta: JobMeta = {
+        kind: "coordinator_operation",
+        opHash,
+        ...(outcome !== "success" ? { errorKind: outcome } : {}),
+      };
+      const insert = db.prepare(
+        "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,meta) VALUES(?,?,?,?,?,?,?,?)",
+      );
+      const metaJson = JSON.stringify(meta);
+      for (const signal of ["traces", "metrics"] as const)
+        insert.run(
+          this.prefix + "op:" + opHash,
+          op.started_at,
+          endedAt,
+          outcome,
+          signal,
+          now,
+          0,
+          metaJson,
+        );
+      db.exec("COMMIT");
+      return {
+        ok: true as const,
+        idempotent: false as const,
+        opHash,
+        durationMs: endedAt - op.started_at,
+        pendingCount,
+      };
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  coordinatorStatus(callerHash: string) {
+    const active = this.activeOperation(callerHash);
+    const openOps = (
+      this.db
+        .prepare(
+          "SELECT count(*) AS n FROM coord_ops WHERE substr(op_key,1,?)=? AND status='open'",
+        )
+        .get(this.prefix.length, this.prefix) as { n: number }
+    ).n;
+    const pendingDispatches = (
+      this.db
+        .prepare(
+          "SELECT count(*) AS n FROM coord_dispatches WHERE substr(dispatch_key,1,?)=? AND status='pending'",
+        )
+        .get(this.prefix.length, this.prefix) as { n: number }
+    ).n;
+    const queuedJobs = (
+      this.db
+        .prepare(
+          "SELECT count(*) AS n FROM jobs WHERE dispatch IS NULL AND substr(pane,1,?)=?",
+        )
+        .get(this.prefix.length, this.prefix) as { n: number }
+    ).n;
+    return {
+      hasActiveOperation: !!active,
+      openOps,
+      pendingDispatches,
+      queuedJobs,
+    };
   }
 }

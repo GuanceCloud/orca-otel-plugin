@@ -1,9 +1,36 @@
 # Orca Telemetry
 
-Orca Telemetry exports traces and duration metrics for Orca Desktop pane activity or [supervised Worker dispatches](#worker-dispatches) over OTLP/HTTP.
+Orca Telemetry exports Orca Desktop pane activity over OTLP/HTTP. Look for
+`orca.task.observation=present` to find [activity with a visible task](#task-observations).
+Each confirmed activity produces one `invoke_agent` span and one duration measurement.
 
 Keep Orca Desktop 1.4.299 or later running with **Settings > Plugins** turned on.
 Use Node.js 24 and the matching Orca IDE CLI on your local machine.
+
+### Try the native API candidate
+
+This checkout builds `v0.1.3-rc.2` locally. The `latest` examples below install
+the public release. To try the candidate with existing settings, use the
+[local build](#development) or extract its installer bundle and run these
+commands from the directory containing `SHA256SUMS`.
+
+```bash
+sha256sum -c SHA256SUMS
+bash install-release.sh ./orca-otel-plugin-v0.1.3-rc.2.tar.gz --no-config
+```
+
+On macOS, use `shasum -a 256 -c SHA256SUMS`. On Windows, use the local
+archive with the [PowerShell installer](#native-windows-desktop).
+For a new installation, replace `--no-config` with the [GTrace options](#gtrace).
+
+**Upgrading from v0.1.2 changes coverage.** This build uses public plugin
+events, hooks and workspace snapshots. It ignores legacy `workers` and
+`captureContent` settings. It stops collecting dispatches and text even for
+previously authorized Runs. On activation it clears queued dispatch payloads,
+including on disabled configurations. Pending dispatch jobs cannot be sent
+and expire under the seven-day retention policy. Ordinary pane jobs retain
+their destination and retry state. Review the [new hooks](#approve-the-worker)
+before approving the upgrade.
 
 ## Install
 
@@ -29,7 +56,7 @@ Keep `install-release.sh` for upgrades and removal.
 
 Use Windows PowerShell 5.1 or PowerShell 7, Node.js 24 and the matching
 Windows Orca IDE CLI. Download `install-release.ps1`, `orca-otel-plugin.tar.gz`,
-its `.sha256` file and `SHA256SUMS` from the [v0.1.1 release](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.1).
+its `.sha256` file and `SHA256SUMS` from the [v0.1.2 release](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.2).
 The v0.1.0 archive predates Windows CLI support.
 
 From that folder, verify the installer against a trusted copy of
@@ -82,7 +109,11 @@ inside the variable.
 When Orca requests approval in an interactive terminal, review the version,
 local source folder, access and fingerprint before answering `[y/N]`.
 The trusted worker runs with your OS account's privileges. It uses
-`agent:read` to receive agent status changes. Only approve a source you trust.
+`agent:read` for agent status changes and workspace snapshots. This build
+also registers `agent.launch.before` and `agent.prompt.before`. Orca passes
+sensitive command, environment and prompt data to these hooks. The handlers
+ignore those fields and continue without modifying or blocking requests.
+Only approve a source you trust.
 
 Enter `y` or `yes` to retry the same install once with that fingerprint.
 The installer checks that the staged folder and its resolved path identify
@@ -143,19 +174,19 @@ This keeps settings and queued data. To delete both, use
 ### Pin a version
 
 Replace `latest` in the installer arguments with a version. For example, to
-install v0.1.1 with existing settings, run `bash install-release.sh v0.1.1 --no-config`.
+install v0.1.2 with existing settings, run `bash install-release.sh v0.1.2 --no-config`.
 
 ### Verify a release
 
 For a manual check, download `install-release.sh`,
-`orca-otel-plugin-v0.1.1.tar.gz` and its `.sha256` file from
-[v0.1.1](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.1)
+`orca-otel-plugin-v0.1.2.tar.gz` and its `.sha256` file from
+[v0.1.2](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.2)
 into an empty directory. Before running the script, compare all three hashes
 with an independently trusted copy of `SHA256SUMS`. Checksums from the same
 server detect corruption but cannot authenticate the source.
 
 ```bash
-sha256sum install-release.sh orca-otel-plugin-v0.1.1.tar.gz{,.sha256}
+sha256sum install-release.sh orca-otel-plugin-v0.1.2.tar.gz{,.sha256}
 ```
 
 On macOS, substitute `shasum -a 256` for `sha256sum`.
@@ -166,7 +197,7 @@ Keep the matching `.sha256` beside the archive. With the GTrace variables set,
 run the following command to skip downloads. The same [approval procedure](#approve-the-worker) applies.
 
 ```bash
-bash install-release.sh ./orca-otel-plugin-v0.1.1.tar.gz --type gtrace \
+bash install-release.sh ./orca-otel-plugin-v0.1.2.tar.gz --type gtrace \
   --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN"
 ```
 
@@ -175,7 +206,7 @@ bash install-release.sh ./orca-otel-plugin-v0.1.1.tar.gz --type gtrace \
 To update from a trusted static mirror, set `STATIC_BASE` to its root.
 
 ```bash
-bash install-release.sh v0.1.1 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
+bash install-release.sh v0.1.2 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
 ```
 
 The released `install-release.sh` uses `ORCA_OTEL_GITHUB_RELEASE_BASE`, then
@@ -192,7 +223,7 @@ Leave both variables unset to use GitHub defaults.
 The worker reads only `~/.config/orca-otel-plugin/gtrace.json` for settings.
 Orca profiles sharing a home directory share this file. Keep it private.
 A missing file, invalid JSON, invalid endpoint or any value other than
-`enabled: true` prevents collection. Content capture is off by default.
+`enabled: true` prevents collection. This build never captures content.
 
 - `--type gtrace` selects the only supported type. A fresh configuration enables
   collection and sets the `To-Headless` header to `true`.
@@ -242,8 +273,11 @@ bash install-release.sh latest --tag env=prod --tag agent_name=orca
 
 Orca manages the installed copy and registry. The installer refuses ambiguous
 or development entries. Uninstalling with or without `--purge` removes staged `source-<hash>` directories
-under `~/.config/orca-otel-plugin/`, even if the plugin is already absent.
-`--purge` also deletes `gtrace.json`, `activity.sqlite` and its `-wal`, `-shm`
+and only the installer-managed files (`orca-otel`, `orca-otel.cmd`, `orca-otel.mjs`,
+`cli.mjs`, `.orca-otel-managed.json`, and `bin/src/`) under
+`~/.config/orca-otel-plugin/bin/`, preserving any unrelated files in `bin/`.
+The installer refuses symlinks and unmanaged conflicting files in `bin/`.
+`--purge` also deletes `launcher-path`, `gtrace.json`, `activity.sqlite` and its `-wal`, `-shm`
 and `-journal` files. Other files and downloaded assets remain.
 
 **Purge before switching tenants.** Reinstalling with retained settings can
@@ -305,7 +339,8 @@ restore the original settings or restart with the new configuration.
 Example worker output for two activities during a receiver outage:
 
 ```text
-[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.1
+[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3-rc.2
+[orca-otel-plugin] INFO agent=orca_lr Coverage: pane_activity, task snapshots only
 [orca-otel-plugin] WARN agent=orca_lr activity=d20195f6680f executor=codex metrics failed HTTP 503 retry=1/3 delay_ms=1000
 [orca-otel-plugin] WARN agent=orca_lr activity=45e8a78e8c61 executor=unknown metrics failed HTTP 503 retry=1/3 delay_ms=1000
 ```
@@ -318,16 +353,8 @@ Example worker output for two activities during a receiver outage:
 - Match `activity` against the first 12 hexadecimal characters of the span's
   `orca.activity.id`. Both signals and their retries share this prefix.
   No new metric dimensions are added.
-- On Host API 1.10 or later in the 1.x series, the worker can use the existing
-  `agent:read` grant for a single `agents.list` lookup at confirmed completion.
-  It passes the event's public `workspaceListId` as the workspace selector.
-  A unique terminal, matching state and identical state start are required.
-  Conflicting resume IDs disqualify a match. The worker ignores titles and
-  task contents. Only `codex` and `antigravity` are recognized. Missing or
-  ambiguous evidence, unavailable APIs, saturation (eight outstanding calls)
-  and timeouts (100 ms) yield `unknown`. The queue retains only the resulting
-  label for attribution. Retries never query a reused terminal. Legacy jobs
-  and jobs interrupted during lookup use `unknown`.
+- `executor` is the allowlisted agent observed on a matching pane. Use
+  [task observations](#task-observations) on the trace to check task visibility.
 - `traces accepted` and `metrics accepted` indicate HTTP acceptance only.
   Verify both signals in the destination to confirm ingestion. Empty 2xx
   responses and valid OTLP acknowledgements are supported. Unexpected bodies
@@ -348,122 +375,64 @@ Example worker output for two activities during a receiver outage:
   This summary has no activity attribution. Logs omit addresses, headers,
   payloads and raw event identifiers.
 
-## Worker dispatches
+## Task observations
 
-Use the [local archive](#local-archive) from this checkout for this feature.
-The published v0.1.1 predates it. Keep the archive, its matching checksum and
-the installer together. On Linux, use `command -v orca-ide` to locate the
-trusted IDE launcher. Use `orca` on macOS. The launcher must resolve to a
-regular file with that name owned by you or root, without group or public
-write access. This mode does not support Windows launchers.
+The runtime uses Orca's public plugin API. It never launches a CLI, reads
+inboxes, searches Runs or opens Orca's private storage. Installation and
+manual status checks still use the CLI.
 
-Obtain the Run ID from the coordinator's `orca-ide orchestration run-current --json`.
-Add the following property to your existing private
-`~/.config/orca-otel-plugin/gtrace.json`, replacing both example values.
-
-```json
-"workers": {
-  "runId": "run_0123456789ab",
-  "cli": "/opt/orca/resources/bin/orca-ide"
-}
+```mermaid
+flowchart TD
+  H["Terminal launch or prompt hook"] --> I["One-use terminal hint"]
+  H --> C["Continue unchanged"]
+  W["Working status"] --> A["Open or resume pane window"]
+  I -.-> A
+  A --> S{"Scoped snapshot available?"}
+  S -->|Yes| M["Match terminal, state, timestamp and session evidence"]
+  S -->|No| U["Unknown observation"]
+  M --> R["Refresh once if still working"]
+  R --> D{"Confirmed done with a start?"}
+  U --> D
+  D -->|Yes| Q["Freeze pane attributes in local queue"]
+  D -->|No| X["Skip unconfirmed activity"]
+  Q --> T["Trace with observations"]
+  Q --> G["Duration metric"]
 ```
 
-This authorizes local metadata discovery for **all existing and future
-supervised dispatches in that one Run**, including released terminals.
-Only enable it for a Run you may monitor. Use the default local desktop
-profile accessible to that launcher with a clean environment. No arguments,
-remote selectors or shell commands are accepted. Remove `workers` to return
-to pane collection. The modes are exclusive to avoid counting a Worker twice.
-Restart after edits and trigger an agent status change to activate the plugin.
+On Host API 1.10+ in the 1.x series the plugin requests `agents.list` for the
+event's `workspaceListId` at each new working state. It never queries the
+focused workspace as a fallback. It requires one matching terminal, identical
+state and state start time, and no conflicting session IDs. It reads no titles.
+Each request has a 100 ms deadline and occupies one of eight slots until
+settled. The plugin schedules one refresh after 1.1 seconds for up to 256
+working panes. Responses for a closed or changed state are discarded.
+A confirmed completion can supply a missing executor only.
 
-```bash
-orca-ide plugin restart local.guance-gtrace
-orca-ide plugin logs local.guance-gtrace
-```
+| Trace field             | Interpretation                                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orca.task.observation` | `present` means the matching row contained a task object. `absent_at_snapshot` requires explicit null. Missing evidence or disagreement yields `unknown`. |
+| `orca.executor`         | `codex`, `antigravity` or `unknown`. Conflicting observations stay unknown.                                                                               |
+| `orca.input.kind`       | Optional `driving`, `orchestration` or `launch` from a terminal prompt attempt.                                                                           |
+| `orca.launch.observed`  | Optional `true` when a terminal launch attempt was observed.                                                                                              |
 
-Look for `Worker discovery: local scope verified`. If unavailable, check the
-launcher and the local profile's permissions. A successful empty list does
-not prove the Run exists. At the receiver, filter `invoke_agent` by
-`orca.scope=worker_dispatch`, group by `orca.run.id`, then inspect
-`orca.task.id`, `orca.dispatch.id`, `orca.worker.agent` and `orca.outcome`.
-The agent comes from the effective launch settings or is `unknown`.
-Follow-ups and retries carry the earlier dispatch fingerprint in
-`orca.follow_up_of` and `orca.retry_of_dispatch_id` when supplied.
-Each completed, failed or cancelled dispatch yields one duration histogram
-point tagged `orca.scope=worker_dispatch`. The span and point measure
-`dispatchedAt` through `completedAt`, including startup and waiting.
+The plugin can associate one unambiguous hint with a new window on the
+same terminal within five seconds. A hook does not establish acceptance.
+Manual typing, restored launches and structured Bot or Worker requests
+can bypass these hooks. A missing hint leaves the field unset.
 
-### Optional Worker text
-
-Set top-level `"captureContent": "worker"` only if authorized to read Run
-tasks and mailbox records and export their text. Otherwise leave it at
-`"none"`. This option adds two read-only Run queries, `task-list` and
-`inbox`. Unrelated records in those responses stay in memory. No messages
-are marked as read. A unique task supplies `task.spec` as **input**.
-Only a `worker_report` result matching a unique `worker_done` by message ID,
-Run, task, dispatch, sender, outcome and body supplies **output**. The
-reporter must match the message handle. When the dispatch has an assigned
-pane, the sender pane must match it by key or stable UUID leaf. Without an
-assigned pane the handles must match exactly. A retry
-can replace the task result. Missing or ambiguous reports, errors alone and
-reports outside the latest 100 messages leave output absent. The collector
-allows a minute after completion for late records. Failed reads defer
-collection even after that minute. It never amends an
-already queued span. The task description may differ from the actual model
-input and the formal report may differ from the final assistant response.
-
-Trace attributes include `input`, `output`, `gtrace.observation.input`,
-`gtrace.observation.output`, `gen_ai.input.messages`,
-`gen_ai.output.messages`, `input_preview`, `output_preview`, `input_length`,
-`output_length` and `orca.input.source` / `orca.output.source` when available.
-Before queuing, the plugin masks common secrets, URLs, email addresses and
-orchestration IDs, limits each field to 4,096 Unicode code points and omits
-source strings over 262,144 UTF-16 units. Previews show up to 160 code points.
-Masking cannot recognize every secret. Keep text off for sensitive Runs.
-Header values must be strings. Invalid headers pause collection.
-Only the trace queue can hold text. At startup and on detected configuration
-changes the plugin strips queued text outside the authorized Run and queue,
-including leased jobs. Disabling capture or removing Worker settings strips
-all pending Worker text. The plugin attempts to abort affected uploads, but
-cannot recall bytes already sent or detect changes reverted between checks.
-
-### Correlation and recovery
-
-Dispatch, task and Run keys are stable SHA-256 fingerprints. Each dispatch
-starts a separate trace unless its explicit `creatorDispatchId` maps to a
-queued or previously recorded Worker span in this Run and destination, or a
-trusted initiator supplied a unique W3C context before collection. For the
-latter, the initiator must write an entry in `workers.contexts` with the
-exact `runId`, `taskId`, `dispatchId` and version 00 `traceparent` in the
-private settings. Protect this file. Orca does not supply that context
-automatically. Task text, pane reuse, ordering, Run membership, retries and
-follow-ups never establish parentage. Unresolved creators fall back to roots
-after a bounded wait.
-
-Status events wake discovery. While active, the plugin also reconciles about
-15 seconds after each pass, with at least 3 seconds between passes. Each
-pass refreshes the first ten `worker-list` entries and advances one history
-page of ten. Expired cursors restart history on the next pass. Up to ten
-additional pending dispatches rotate through `worker-show` checks per pass.
-The in-memory list holds up to 1,024 entries. History recovers overflow
-and rebuilds the list after a restart. Calls run sequentially with
-a four-second timeout and a 4 MiB output limit each. Inaccessible, stale or
-inconsistent records may be missed. Identifiers for queued dispatches and
-their trace and span IDs persist in `activity.sqlite` until purge, scoped by
-Run and destination. A changed destination can replay history. Trace and
-metric jobs use the independent retry limits above. A crash after remote
-acceptance can still repeat a delivery.
+Task projections can be cached, stale or absent for brief assignments.
+A positive observation can help locate a Worker activity. It does not
+establish a Worker role, dispatch count, parent, actual input or final reply.
+No Run selection or CLI path is needed. No history is replayed after inactivity.
 
 ## Pane signals
 
-The worker listens only to `agent.status.changed`. Each confirmed `working` to
-`done` interval produces one orchestration span and one duration measurement.
+`agent.status.changed` supplies the `working` and `done` boundaries.
+The same pane can host multiple activities. Chat, Bot and Worker status
+events share a schema. The plugin collects no transcripts, tool calls,
+model calls or token counts.
 
-Chat, Bot and Worker panes expose the same status events. The plugin cannot tell
-their roles apart, infer parentage or count user turns. It collects no prompts,
-transcripts, model calls, tool calls or token counts.
-
-Filter on `orca.layer=orchestration` and `agent_runtime=orca`. The `invoke_agent` root represents pane activity, tagged `orca.scope=pane_activity`. It has no parent or execution children. Do not add this workflow to execution-layer request totals. `gen_ai.workflow.duration` is a DELTA histogram in seconds derived from the same interval. Its point attributes are `final_status` and `status`. The trace-only `orca.activity.id` is a SHA-256 fingerprint, independent of any session or turn ID.
+Filter on `orca.layer=orchestration` and `agent_runtime=orca`. The `invoke_agent` root represents pane activity, tagged `orca.scope=pane_activity`. It has no parent or execution children. Do not add this workflow to execution-layer request totals. `gen_ai.workflow.duration` is a DELTA histogram in seconds derived from the same interval. Its point attributes are `orca.scope`, `final_status` and `status`. The trace-only `orca.activity.id` is a SHA-256 fingerprint, independent of any session or turn ID.
 
 | Host outcome                    | final_status | Span status | Metric status |
 | ------------------------------- | ------------ | ----------- | ------------- |
@@ -473,6 +442,56 @@ Filter on `orca.layer=orchestration` and `agent_runtime=orca`. The `invoke_agent
 | absent, unconfirmed, superseded | omitted      | omitted     | omitted       |
 
 Failures and cancellations carry bounded `error.type` values. Waiting and blocked time is included. Missing starts, stale events and unconfirmed finishes can cause undercounting. Missed transitions can merge activity on a reused pane. See [evidence and limitations](docs/product-research.md).
+
+## Coordinator dispatch telemetry
+
+The installer also places a local coordinator entrypoint at
+`~/.config/orca-otel-plugin/bin/orca-otel` (`%USERPROFILE%\.config\orca-otel-plugin\bin\orca-otel.cmd`
+on Windows) without modifying your shell profile, Orca binaries, or host
+settings. It integrates directly into coordinator workflows without requiring
+manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by hand.
+
+### Workflow
+
+1. Open an explicit coordinator operation root:
+
+   ```bash
+   ~/.config/orca-otel-plugin/bin/orca-otel op-start --json
+   ```
+
+2. Start one or more supervised workers using the same flags as `orca orchestration worker-start`:
+
+   ```bash
+   ~/.config/orca-otel-plugin/bin/orca-otel worker-start --environment local --spec "Task brief" --worktree current --agent codex --json
+   ```
+
+   Only a successful `worker-start` receipt binds the child dispatch (`runId`, `taskId`, `dispatchId`) to the open coordinator operation, using the coordinator-measured dispatch start timestamp. Orca flags such as `--spec`, `--spec-file`, `--task`, `--item`, `--worktree`, and `--agent` are passed through verbatim; telemetry failures after a successful dispatch never fail or re-run `worker-start`.
+
+3. Settle each worker on `worker_done` or explicit termination:
+   - Wrapper paths (no manual ID copying):
+     - `orca-otel check ...` settles `worker_done` and terminal `escalation` (`stopReason`) messages returned by Orca.
+     - `orca-otel worker-stop --dispatch <id> ...` and `orca-otel worker-abandon --dispatch <id> ...` settle confirmed explicit terminations.
+   - Chat-wake paths:
+     - `orca-otel worker-settle --run <runId> --task <taskId> --dispatch <dispatchId> --outcome succeeded|failed|cancelled|stopped|abandoned|exited|lost [--at <ms>]`
+     - `orca-otel worker-settle --receipt <path|->`
+     - `orca-otel worker-settle --dispatch <dispatchId> --from-show` (queries `orca orchestration worker-show --dispatch <dispatchId> --full --json` for that already-bound dispatch only, verifies `runId`/`taskId`/`dispatchId` and authoritative terminal status, and records the authoritative `dispatch.completedAt` timestamp without substituting delayed command execution time or misclassifying unknown/stopped states as `worker_done`)
+
+   Each settlement verifies that hashed `runId`, `taskId`, `dispatchId` (and optional `--op`) match the bound `worker-start` record and that `settledAt > dispatchedAt`. It enqueues both signals in `activity.sqlite` and flushes OTLP immediately without waiting for the next pane activation.
+
+4. Close the coordinator operation root and flush immediately:
+
+   ```bash
+   ~/.config/orca-otel-plugin/bin/orca-otel op-end --json
+   ```
+
+   Use `orca-otel flush --json` to retry any queued jobs when the background plugin worker is idle. When `gtrace.json` is absent or `enabled` is not `true`, wrapper commands pass straight through to `orca orchestration` without creating `activity.sqlite` or blocking execution.
+
+### Semantics and privacy
+
+- **Coordinator root (`orca.scope=coordinator_operation`)**: independent `invoke_agent` root span and `gen_ai.workflow.duration` DELTA histogram in seconds, carrying `orca.operation.id`, `orca.outcome`, `status`, and `final_status`.
+- **Child dispatch (`orca.scope=worker_dispatch`)**: child `invoke_agent` span parented to its `coordinator_operation` (`traceId` shared, `parentSpanId` set) and `gen_ai.workflow.duration` DELTA histogram with `orca.scope=worker_dispatch`. Carries `orca.timing.basis=dispatch_to_settlement` and `orca.settlement.source` (`worker_done`, `worker_stop`, `worker_abandon`, `escalation`, or `termination`), plus hashed `orca.operation.id`, `orca.run.id`, `orca.task.id`, and `orca.dispatch.id`.
+- **Timing boundary**: represents coordinator dispatch-to-settlement wall time, not internal agent/model execution time. Errors use bounded `error.type=orca.<reason>` values.
+- **No content, global scans, or plaintext identifiers**: task specs, reply bodies, commands, environment variables, credentials, and raw `runId`, `taskId`, `dispatchId`, or session identifiers are never persisted to SQLite, logged, or exported. The entrypoint never scans `worker-list`, `task-list`, or inboxes globally; `--from-show` queries only the explicitly bound dispatch. All coordinator correlation IDs are SHA-256 hashed at the boundary and scoped by `queueId`, endpoint, and headers.
 
 ## Development
 
@@ -489,7 +508,7 @@ npm run check
 npm test
 "$cli" plugin test . --json
 "$cli" plugin check . --json
-npm run package -- v0.1.1
+npm run package -- v0.1.3-rc.2
 (cd dist && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 tar -xzf dist/orca-otel-plugin.tar.gz -C "$tmp"

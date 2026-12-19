@@ -1,11 +1,12 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
+import { hash } from "./activity.ts";
 
 export const root = () => join(homedir(), ".config", "orca-otel-plugin");
 export type Config = {
   enabled: boolean;
-  workers?: import("./dispatch.ts").Workers;
+  workers?: unknown;
   captureContent?: string;
   queueId?: string;
   endpoint: string;
@@ -85,11 +86,22 @@ export function resource(c: Pick<Config, "resourceAttributes"> = {}) {
     "service.name": "gtrace-orca",
     "telemetry.sdk.language": "nodejs",
     "telemetry.sdk.name": "gtrace",
-    "telemetry.sdk.version": "0.1.1",
+    "telemetry.sdk.version": "0.1.3-rc.2",
     agent_runtime: "orca",
     agent_name: "orca",
     ...tags,
     "gen_ai.agent.name": tags.agent_name ?? "orca",
     "orca.layer": "orchestration",
   };
+}
+
+// Do not send retained jobs through a freshly provisioned configuration.
+export function queueScope(c: Config) {
+  return hash(
+    "queue",
+    c.queueId ?? "manual",
+    url(c, "traces").href,
+    url(c, "metrics").href,
+    Object.entries(c.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  );
 }

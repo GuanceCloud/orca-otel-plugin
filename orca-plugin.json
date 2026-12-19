@@ -3,10 +3,30 @@
   "execution": "trusted-worker",
   "id": "guance-gtrace",
   "name": "Orca Telemetry",
-  "description": "Exports confirmed Orca pane activity or authorized Worker dispatches to a configured OTLP endpoint.",
-  "version": "0.1.1",
-  "engines": {"orca": ">=1.4.299"},
+  "description": "Exports pane activity, executor and task observations over OTLP. Observes terminal launch and prompt metadata without recording text.",
+  "version": "0.1.3-rc.2",
+  "engines": {
+    "orca": ">=1.4.299"
+  },
   "main": "src/main.ts",
-  "capabilities": [{"kind":"agent:read"}],
-  "contributes": {"events": [{"on": "agent.status.changed"}]}
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
+      },
+      {
+        "event": "agent.prompt.before"
+      }
+    ]
+  }
 }

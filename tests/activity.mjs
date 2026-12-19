@@ -202,6 +202,7 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
     assert.equal(Number(point.count), 1);
     assert.equal(Number(point.bucketCounts[1]), 1);
     assert.deepEqual(attributes(point.attributes), {
+      "orca.scope": "pane_activity",
       final_status: i === 2 ? "cancelled" : "completed",
       status: i ? "error" : "completed",
     });
@@ -286,9 +287,9 @@ test("retained jobs and open windows belong only to their original configuration
 test("legacy migration and late lookup cannot change a leased pair", (t) => {
   const file = fixture(t);
   const previous = new Store(file, "fixture");
-  previous.db.exec("ALTER TABLE jobs DROP COLUMN executor");
   previous.record(sanitize(event("pane", "working", 1)));
   previous.record(sanitize(event("pane", "done", 2, "success")));
+  previous.db.exec("ALTER TABLE jobs DROP COLUMN executor");
   previous.db.close();
   const db = new Store(file, "fixture");
   const first = db.claim();
@@ -298,11 +299,15 @@ test("legacy migration and late lookup cannot change a leased pair", (t) => {
   db.db.close();
 });
 
-test("log attribution leaves both OTLP payloads unchanged", () => {
+test("executor enriches the span without changing metric dimensions", () => {
   const interval = { pane: "example", start: 1, end: 2, outcome: "success" };
   const config = { enabled: true, endpoint: "http://127.0.0.1" };
-  assert.deepEqual(
-    encode({ ...interval, executor: "codex" }, config),
-    encode(interval, config),
+  const body = encode({ ...interval, executor: "codex" }, config);
+  assert.deepEqual(body.metrics, encode(interval, config).metrics);
+  assert.equal(
+    attributes(decodeTrace(body.traces)[0].scopeSpans[0].spans[0].attributes)[
+      "orca.executor"
+    ],
+    "codex",
   );
 });

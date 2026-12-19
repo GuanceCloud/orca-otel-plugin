@@ -174,6 +174,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
       output,
       /agent:read[\s\S]*Fingerprint: ap1-[b]{32}[\s\S]*\[y\/N\]/,
     );
+    assert.match(output, /agent\.launch\.before and agent\.prompt\.before/);
     assert(output.includes(source));
     assert(!existsSync(file));
   }
@@ -191,6 +192,9 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     "gone",
     "digest",
     "access",
+    "missing-hook",
+    "duplicate-hook",
+    "extra-hook",
     "list",
     "error",
     "pipe",
@@ -232,7 +236,13 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     rmSync(file);
   }
   const installed = await run("/agent_plugins/", ...flags, ...approve);
-  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.1\./);
+  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.3-rc\.2\./);
+  const coordBin = join(home, ".config/orca-otel-plugin/bin/orca-otel");
+  assert(existsSync(coordBin));
+  const coordStatus = JSON.parse(
+    (await exec(coordBin, ["status", "--json"], { env })).stdout,
+  );
+  assert.equal(coordStatus.enabled, true);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(config().headers["X-Token"], "synthetic");
   assert.equal(config().resourceAttributes.env, "qa");
@@ -249,7 +259,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await terminal("y\n", "", 0, [first, retry], "local", ["--no-config"]);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
-  await run(null, "0.1.1", "--no-config", ...approve);
+  await run(null, "0.1.3-rc.2", "--no-config", ...approve);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await run(null, "latest", ...approve);
   assert.deepEqual(config(), before);
@@ -266,7 +276,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   );
   assert(
     requests.includes(
-      "/releases/download/v0.1.1/orca-otel-plugin-v0.1.1.tar.gz",
+      "/releases/download/v0.1.3-rc.2/orca-otel-plugin-v0.1.3-rc.2.tar.gz",
     ),
   );
   assert(
@@ -278,13 +288,13 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     {
       env: {
         ...env,
-        ORCA_OTEL_GITHUB_RELEASE_BASE: base + "/releases/download/v0.1.1-rc1",
+        ORCA_OTEL_GITHUB_RELEASE_BASE: base + "/releases/download/v0.1.2-rc1",
         OSS_ENDPOINT: base + "/stale",
       },
     },
   );
   assert(
-    requests.includes("/releases/download/v0.1.1-rc1/orca-otel-plugin.tar.gz"),
+    requests.includes("/releases/download/v0.1.2-rc1/orca-otel-plugin.tar.gz"),
   );
   for (const entry of ["install.sh", "install-release.sh"]) {
     const script = "dist/" + entry;
@@ -301,7 +311,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
       "bash",
       [
         script,
-        "v0.1.1",
+        "v0.1.3-rc.2",
         "--no-config",
         "--oss-endpoint",
         base + "/mirror/releases/",
@@ -313,7 +323,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
       requests.slice(-2),
       ["", ".sha256"].map(
         (suffix) =>
-          "/mirror/releases/download/v0.1.1/orca-otel-plugin-v0.1.1.tar.gz" +
+          "/mirror/releases/download/v0.1.3-rc.2/orca-otel-plugin-v0.1.3-rc.2.tar.gz" +
           suffix,
       ),
     );
@@ -339,12 +349,52 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     );
   }
   assert(config().queueId);
+  const binDir = join(home, ".config/orca-otel-plugin/bin");
+  const customBin = join(binDir, "keep-custom");
+  writeFileSync(customBin, "#!/bin/sh\necho custom\n", { mode: 0o700 });
+  const manifest = JSON.parse(
+    readFileSync(join(binDir, ".orca-otel-managed.json"), "utf8"),
+  );
+  assert.equal(manifest.managedBy, "local.guance-gtrace");
+
+  // Upgrade preserves unrelated files inside bin/.
+  await run(null, "latest", "--no-config", ...approve);
+  assert.equal(readFileSync(customBin, "utf8"), "#!/bin/sh\necho custom\n");
+
+  // Uninstall removes only owned bin entries and preserves unrelated files inside bin/.
   const removed = await run(null, "latest", "--uninstall");
   assert.equal(removed.stdout.trim(), "Removed Orca Telemetry");
+  assert(!existsSync(coordBin));
+  assert(!existsSync(join(binDir, ".orca-otel-managed.json")));
+  assert(!existsSync(join(binDir, "src")));
+  assert.equal(readFileSync(customBin, "utf8"), "#!/bin/sh\necho custom\n");
   assert(existsSync(file));
+
+  // Unmanaged conflict at owned path refuses install and stays intact on uninstall.
+  writeFileSync(coordBin, "#!/bin/sh\necho user-owned\n", { mode: 0o700 });
+  await assert.rejects(run(null, ...flags, ...approve));
+  await run(null, "latest", "--uninstall");
+  assert.equal(readFileSync(coordBin, "utf8"), "#!/bin/sh\necho user-owned\n");
+  rmSync(coordBin);
+
+  // Symlink at owned path refuses install without removing unrelated files.
+  symlinkSync(customBin, coordBin);
+  await assert.rejects(run(null, ...flags, ...approve));
+  assert.equal(readFileSync(customBin, "utf8"), "#!/bin/sh\necho custom\n");
+  rmSync(coordBin);
+
   rmSync(file);
   await run(null, ...flags, ...approve);
+  assert(existsSync(coordBin));
   assert.notEqual(config().queueId, before.queueId);
   await run(null, "latest", "--uninstall", "--purge");
+  assert(!existsSync(coordBin));
   assert(!existsSync(file));
+  assert.equal(readFileSync(customBin, "utf8"), "#!/bin/sh\necho custom\n");
+  rmSync(customBin);
+  // Empty bin directory is removed when purge/uninstall removes the last owned files.
+  await run(null, ...flags, ...approve);
+  assert(existsSync(coordBin));
+  await run(null, "latest", "--uninstall", "--purge");
+  assert(!existsSync(binDir));
 });

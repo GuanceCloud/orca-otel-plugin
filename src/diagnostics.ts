@@ -66,9 +66,7 @@ export function diagnostics(orca: OrcaWorkerApi, config?: Config) {
     delay: number | undefined,
   ) {
     const { signal, tries } = job;
-    const source = job.worker
-      ? "source=worker_dispatch "
-      : `activity=${activityId(job).slice(0, 12)} executor=${executor(job.executor)} `;
+    const source = `activity=${activityId(job).slice(0, 12)} executor=${executor(job.executor)} `;
     const emit = (message: string, level: Level = "WARN") =>
       report(message, level, source);
 
