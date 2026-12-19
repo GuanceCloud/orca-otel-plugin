@@ -7,30 +7,18 @@ Each confirmed activity produces one `invoke_agent` span and one duration measur
 Keep Orca Desktop 1.4.299 or later running with **Settings > Plugins** turned on.
 Use Node.js 24 and the matching Orca IDE CLI on your local machine.
 
-### Try the native API candidate
+### Upgrading from v0.1.2
 
-This checkout builds `v0.1.3-rc.2` locally. The `latest` examples below install
-the public release. To try the candidate with existing settings, use the
-[local build](#development) or extract its installer bundle and run these
-commands from the directory containing `SHA256SUMS`.
+Version 0.1.3 removes Run polling and text capture. It ignores legacy
+`workers` and `captureContent` settings. Pane activity is independent again.
+For linked Worker spans, [dispatch through the installed coordinator command](#coordinator-dispatch-telemetry)
+and use `--json` for automatic correlation.
 
-```bash
-sha256sum -c SHA256SUMS
-bash install-release.sh ./orca-otel-plugin-v0.1.3-rc.2.tar.gz --no-config
-```
-
-On macOS, use `shasum -a 256 -c SHA256SUMS`. On Windows, use the local
-archive with the [PowerShell installer](#native-windows-desktop).
-For a new installation, replace `--no-config` with the [GTrace options](#gtrace).
-
-**Upgrading from v0.1.2 changes coverage.** This build uses public plugin
-events, hooks and workspace snapshots. It ignores legacy `workers` and
-`captureContent` settings. It stops collecting dispatches and text even for
-previously authorized Runs. On activation it clears queued dispatch payloads,
-including on disabled configurations. Pending dispatch jobs cannot be sent
-and expire under the seven-day retention policy. Ordinary pane jobs retain
-their destination and retry state. Review the [new hooks](#approve-the-worker)
-before approving the upgrade.
+On activation the plugin clears queued legacy dispatch payloads,
+including on disabled configurations. Pending legacy dispatch jobs cannot
+be sent and expire under the seven-day retention policy. Ordinary pane jobs
+retain their destination and retry state. Review the [new hooks](#approve-the-worker)
+before [upgrading](#upgrade).
 
 ## Install
 
@@ -56,7 +44,7 @@ Keep `install-release.sh` for upgrades and removal.
 
 Use Windows PowerShell 5.1 or PowerShell 7, Node.js 24 and the matching
 Windows Orca IDE CLI. Download `install-release.ps1`, `orca-otel-plugin.tar.gz`,
-its `.sha256` file and `SHA256SUMS` from the [v0.1.2 release](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.2).
+its `.sha256` file and `SHA256SUMS` from the [v0.1.3 release](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.3).
 The v0.1.0 archive predates Windows CLI support.
 
 From that folder, verify the installer against a trusted copy of
@@ -174,19 +162,19 @@ This keeps settings and queued data. To delete both, use
 ### Pin a version
 
 Replace `latest` in the installer arguments with a version. For example, to
-install v0.1.2 with existing settings, run `bash install-release.sh v0.1.2 --no-config`.
+install v0.1.3 with existing settings, run `bash install-release.sh v0.1.3 --no-config`.
 
 ### Verify a release
 
 For a manual check, download `install-release.sh`,
-`orca-otel-plugin-v0.1.2.tar.gz` and its `.sha256` file from
-[v0.1.2](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.2)
+`orca-otel-plugin-v0.1.3.tar.gz` and its `.sha256` file from
+[v0.1.3](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.3)
 into an empty directory. Before running the script, compare all three hashes
 with an independently trusted copy of `SHA256SUMS`. Checksums from the same
 server detect corruption but cannot authenticate the source.
 
 ```bash
-sha256sum install-release.sh orca-otel-plugin-v0.1.2.tar.gz{,.sha256}
+sha256sum install-release.sh orca-otel-plugin-v0.1.3.tar.gz{,.sha256}
 ```
 
 On macOS, substitute `shasum -a 256` for `sha256sum`.
@@ -197,7 +185,7 @@ Keep the matching `.sha256` beside the archive. With the GTrace variables set,
 run the following command to skip downloads. The same [approval procedure](#approve-the-worker) applies.
 
 ```bash
-bash install-release.sh ./orca-otel-plugin-v0.1.2.tar.gz --type gtrace \
+bash install-release.sh ./orca-otel-plugin-v0.1.3.tar.gz --type gtrace \
   --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN"
 ```
 
@@ -206,7 +194,7 @@ bash install-release.sh ./orca-otel-plugin-v0.1.2.tar.gz --type gtrace \
 To update from a trusted static mirror, set `STATIC_BASE` to its root.
 
 ```bash
-bash install-release.sh v0.1.2 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
+bash install-release.sh v0.1.3 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
 ```
 
 The released `install-release.sh` uses `ORCA_OTEL_GITHUB_RELEASE_BASE`, then
@@ -339,7 +327,7 @@ restore the original settings or restart with the new configuration.
 Example worker output for two activities during a receiver outage:
 
 ```text
-[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3-rc.2
+[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3
 [orca-otel-plugin] INFO agent=orca_lr Coverage: pane_activity, task snapshots only
 [orca-otel-plugin] WARN agent=orca_lr activity=d20195f6680f executor=codex metrics failed HTTP 503 retry=1/3 delay_ms=1000
 [orca-otel-plugin] WARN agent=orca_lr activity=45e8a78e8c61 executor=unknown metrics failed HTTP 503 retry=1/3 delay_ms=1000
@@ -543,7 +531,7 @@ npm run check
 npm test
 "$cli" plugin test . --json
 "$cli" plugin check . --json
-npm run package -- v0.1.3-rc.2
+npm run package -- v0.1.3
 (cd dist && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 tar -xzf dist/orca-otel-plugin.tar.gz -C "$tmp"

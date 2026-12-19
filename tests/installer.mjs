@@ -236,7 +236,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
     rmSync(file);
   }
   const installed = await run("/agent_plugins/", ...flags, ...approve);
-  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.3-rc\.2\./);
+  assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.3\./);
   const coordBin = join(home, ".config/orca-otel-plugin/bin/orca-otel");
   assert(existsSync(coordBin));
   const coordStatus = JSON.parse(
@@ -259,7 +259,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await terminal("y\n", "", 0, [first, retry], "local", ["--no-config"]);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
-  await run(null, "0.1.3-rc.2", "--no-config", ...approve);
+  await run(null, "0.1.3", "--no-config", ...approve);
   assert.equal(readFileSync(file, "utf8"), JSON.stringify(before));
   await run(null, "latest", ...approve);
   assert.deepEqual(config(), before);
@@ -276,7 +276,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   );
   assert(
     requests.includes(
-      "/releases/download/v0.1.3-rc.2/orca-otel-plugin-v0.1.3-rc.2.tar.gz",
+      "/releases/download/v0.1.3/orca-otel-plugin-v0.1.3.tar.gz",
     ),
   );
   assert(
@@ -311,7 +311,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
       "bash",
       [
         script,
-        "v0.1.3-rc.2",
+        "v0.1.3",
         "--no-config",
         "--oss-endpoint",
         base + "/mirror/releases/",
@@ -323,7 +323,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
       requests.slice(-2),
       ["", ".sha256"].map(
         (suffix) =>
-          "/mirror/releases/download/v0.1.3-rc.2/orca-otel-plugin-v0.1.3-rc.2.tar.gz" +
+          "/mirror/releases/download/v0.1.3/orca-otel-plugin-v0.1.3.tar.gz" +
           suffix,
       ),
     );
