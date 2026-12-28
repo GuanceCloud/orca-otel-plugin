@@ -75,3 +75,24 @@ their operation ownership. Native records cannot be recovered after the
 host loses the current binding or replaces the task's latest dispatch.
 Coordinator tests exercise synthetic public CLI projections on loopback.
 Live coordinator permission and field availability still need confirmation.
+
+
+### Coordinator startup and activation
+
+The 1.4.299 CLI help marks orchestration coordinator-start as retired and
+describes agent hooks as Orca-managed status hooks. The generated host
+event union contains workspace, editor and agent status events. Neither
+the launch nor prompt hook proves that an agent is a coordinator or that
+a worker was created. The host starts trusted plugin code on demand without
+the coordinating caller. No supported startup callback in these surfaces
+can bind the current Run. The installed ensure command therefore runs in
+the coordinator's own startup or resume workflow.
+
+A durable boundary uses the caller hash and destination scope. The
+coordinator obtains a lease before acknowledging readiness and renews
+independently of slow reads. Expiry, owner replacement and process failure
+cannot reset the activation time. A new observer can recover in-flight
+work through the same public projections. Whole-second completion times
+are intervals for eligibility only. Export preserves source timestamps.
+Negative evidence is scoped to the caller and task projection and does
+not grant ownership to another observer.

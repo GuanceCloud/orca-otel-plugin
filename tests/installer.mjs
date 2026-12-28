@@ -239,7 +239,7 @@ test("release checksums, OSS and GitHub, trust gate, upgrades and purge", async 
   assert.match(installed.stdout, /^Installed Orca Telemetry 0\.1\.3\./);
   const coordBin = join(home, ".config/orca-otel-plugin/bin/orca-otel");
   assert(existsSync(coordBin));
-  assert.match((await exec(coordBin, ["--help"], { env })).stdout, /observe/);
+  assert.match((await exec(coordBin, ["--help"], { env })).stdout, /ensure/);
   const coordStatus = JSON.parse(
     (await exec(coordBin, ["status", "--json"], { env })).stdout,
   );

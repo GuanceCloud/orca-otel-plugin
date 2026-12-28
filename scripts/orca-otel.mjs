@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { setTimeout as delay } from "node:timers/promises";
-import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { fork, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -776,6 +777,11 @@ async function fetchShowRecord(dispatchId, scopeFlags) {
     hasFull: !!d,
     status: d.status,
     dispatchedAt: parseInstant(d.dispatchedAt),
+    foreign:
+      !!r.server ||
+      !!r.coordinatedFrom ||
+      d.hostScope?.kind === "ssh" ||
+      r.worker?.state === "unsupervised",
     local:
       !r.server &&
       !r.coordinatedFrom &&
@@ -1298,28 +1304,43 @@ function createdHere(d) {
 
 // Recover the raw lookup keys only inside an authenticated coordinator call.
 // Neither the plugin worker nor a process guessing the caller from cwd may scan.
-async function observeTask(store, runId, task, startedAt) {
+async function observeTask(store, runId, task, startedAt, boundOnly) {
   const taskId = task.id;
   const d = (await localRead("dispatch-show", "--task", taskId))?.dispatch;
   if (
-    !createdHere(d) ||
-    !validKey(d.id) ||
+    !validKey(d?.id) ||
     d.task_id !== taskId ||
     d.run_id !== runId ||
     (task.dispatch_id != null && task.dispatch_id !== d.id)
   )
     return false;
+  if (!createdHere(d)) {
+    const creator =
+      session || terminal?.startsWith("orca_session_id:")
+        ? d.creator_orca_session_id
+        : d.creator_handle;
+    if (
+      identifier(d.creator_dispatch_id) ||
+      d.depth > 1 ||
+      (d.depth === 1 && identifier(creator))
+    )
+      return "foreign";
+    return false;
+  }
+  if (boundOnly && !store.hasBoundDispatch(hashDispatch(d.id)).ok) return false;
   const dispatchedAt = parseInstant(d.dispatched_at);
   if (!dispatchedAt || dispatchedAt < startedAt) return false;
   const shown = await fetchShowRecord(d.id, localFlags);
   if (
-    !shown?.local ||
+    !shown ||
     shown.runId !== runId ||
     shown.taskId !== taskId ||
     shown.dispatchedAt !== dispatchedAt ||
     shown.status !== d.status
   )
     return false;
+  if (shown.foreign) return "foreign";
+  if (!shown.local) return false;
   const runHash = hashRun(runId),
     taskHash = hashTask(taskId),
     dispatchHash = hashDispatch(d.id);
@@ -1374,8 +1395,16 @@ async function observeTask(store, runId, task, startedAt) {
   }).ok;
 }
 
-let cursor = 0;
-async function observePass(store) {
+// Orca's SQLite-style UTC timestamps may only identify a whole second.
+// Keep the overlapping second, without relaxing precise millisecond receipts.
+function beforeActivation(raw, enabledAt) {
+  const end = parseInstant(raw);
+  if (!end) return false;
+  const wholeSecond = typeof raw === "string" && !raw.includes(".");
+  return end + (wholeSecond ? 999 : 0) < enabledAt;
+}
+
+async function observePass(store, enabledAt) {
   const run = (await localRead("run-current"))?.run;
   if (!validKey(run?.id) || run.legacy) return { bound: false, verified: 0 };
   const list = await localRead("task-list", "--run", run.id, "--brief");
@@ -1385,51 +1414,148 @@ async function observePass(store) {
     !Array.isArray(list.tasks)
   )
     return { bound: true, verified: 0 };
+  const caller = callerHash(),
+    runHash = hashRun(run.id),
+    now = Date.now();
+  const candidates = [];
+  for (const task of list.tasks) {
+    const start = parseInstant(task?.created_at);
+    if (
+      !validKey(task?.id) ||
+      task.run_id !== run.id ||
+      !["dispatched", "completed", "failed"].includes(task.status) ||
+      !start ||
+      start > now ||
+      (task.status !== "dispatched" &&
+        (parseInstant(task.completed_at) ?? start) < now - 7 * 86400000)
+    )
+      continue;
+    const key = hash("orca.observation.v1", run.id, task.id);
+    const rejection = hash(
+      "orca.rejected.v1",
+      caller,
+      key,
+      task.status,
+      task.dispatch_id,
+      task.completed_at,
+    );
+    const touched = store.observationPriority(key, rejection, now);
+    if (touched == null) continue;
+    const boundOnly =
+      task.status !== "dispatched" &&
+      beforeActivation(task.completed_at, enabledAt);
+    if (boundOnly && !store.pendingTask(caller, runHash, hashTask(task.id)))
+      continue;
+    candidates.push({ task, start, key, rejection, touched, boundOnly });
+  }
+  // Alternate newest and least recently checked. This also works across
+  // restarts and when Orca changes the order or appends tasks between passes.
+  const newest = [...candidates].sort((a, b) => b.start - a.start);
+  const oldest = candidates.sort(
+    (a, b) => a.touched - b.touched || a.start - b.start,
+  );
+  const queue = new Set();
+  for (let i = 0; i < newest.length; i++) {
+    queue.add(newest[i]);
+    queue.add(oldest[i]);
+  }
   let verified = 0,
     budget = 12;
-  // A rotated starting point prevents a large backlog of unavailable
-  // projections from starving other tasks in the same Run.
-  const tasks = list.tasks;
-  let remaining = tasks.length;
+  const next = queue.values();
   async function consume() {
-    while (remaining > 0 && budget > 0) {
-      remaining--;
-      const task = tasks[cursor++ % tasks.length];
-      const start = parseInstant(task?.created_at);
-      if (
-        !validKey(task?.id) ||
-        task.run_id !== run.id ||
-        !["dispatched", "completed", "failed"].includes(task.status) ||
-        !start ||
-        start < Date.now() - 7 * 86400000 ||
-        start > Date.now()
-      )
-        continue;
-      const finish = store.claimObservation(
-        hash("orca.observation.v1", run.id, task.id),
-      );
+    while (budget > 0) {
+      const item = next.next().value;
+      if (!item) return;
+      const finish = store.claimObservation(item.key);
       if (!finish) continue;
       budget--;
-      let done = false;
+      let result = false;
       try {
-        done = await observeTask(store, run.id, task, start);
-        if (done) verified++;
+        result = await observeTask(
+          store,
+          run.id,
+          item.task,
+          item.start,
+          item.boundOnly,
+        );
+        if (result === true) verified++;
       } catch {
-        // Unavailable or inconsistent projections are not terminal evidence.
+        // Inconsistent or unavailable projections need another read.
       } finally {
-        finish(done);
+        finish(
+          result === true,
+          result === "foreign" ? item.rejection : undefined,
+        );
       }
     }
   }
-  await Promise.allSettled([consume(), consume()]);
+  await Promise.all([consume(), consume()]);
   return { bound: true, verified };
 }
 
-async function handleObserve(args) {
+function sameTarget(scope) {
+  const config = readConfig();
+  return config && queueScope(config) === scope;
+}
+
+async function ensureObserver(store, scope) {
+  const caller = callerHash();
+  if (store.observerState(caller) === "inactive") {
+    // Only the winner of the database lease can enter the read loop.
+    const child = fork(fileURLToPath(import.meta.url), ["supervise"], {
+      detached: true,
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    child.send(scope, () => {
+      if (child.connected) child.disconnect();
+    });
+    child.unref();
+  }
+  const deadline = Date.now() + 5000;
+  do {
+    if (!sameTarget(scope)) break;
+    if (store.observerState(caller) === "ready") {
+      console.log(JSON.stringify({ ready: true }));
+      return;
+    }
+    await delay(50);
+  } while (Date.now() < deadline);
+  throw Error("Observer startup not confirmed");
+}
+
+// The supervisor only follows its own child. No session credentials, caller
+// handles or Run IDs are stored for a system service to replay.
+async function supervise() {
+  if (!process.channel) throw Error("Internal command");
+  const [scope] = await once(process, "message");
+  let wait = 500;
+  while (sameTarget(scope)) {
+    const started = Date.now();
+    const child = fork(fileURLToPath(import.meta.url), ["monitor"], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      windowsHide: true,
+    });
+    child.send(scope);
+    const [code] = await once(child, "exit");
+    if (code === 0) return;
+    await delay(wait);
+    wait = Date.now() - started > 60000 ? 500 : Math.min(wait * 2, 30000);
+  }
+}
+
+async function handleObserve(args, expected) {
   const { values } = parseArgs({
     args,
-    options: { once: { type: "boolean" }, background: { type: "boolean" } },
+    options: {
+      once: { type: "boolean" },
+      background: { type: "boolean" },
+      stop: { type: "boolean" },
+    },
   });
+  if (Object.values(values).filter(Boolean).length > 1)
+    throw Error("Choose one observation mode");
   if (!session && !terminal)
     throw Error("An injected local coordinator identity is required");
   if (
@@ -1438,48 +1564,56 @@ async function handleObserve(args) {
     (process.env.ORCA_ENVIRONMENT && process.env.ORCA_ENVIRONMENT !== "local")
   )
     throw Error("Observation requires a local coordinator");
-  const config = readConfig();
-  if (!config) return;
-  const scope = queueScope(config);
-  if (values.background) {
-    if (values.once) throw Error("Choose one observation mode");
-    const child = spawn(
-      process.execPath,
-      [fileURLToPath(import.meta.url), "observe"],
-      {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      },
-    );
-    child.on("error", () => console.error("Coordinator observer unavailable"));
-    child.unref();
-    return;
-  }
   const opened = openStore();
   if (!opened) return;
-  if (queueScope(opened.config) !== scope) return opened.store.db.close();
-  const { store } = opened;
+  const { store, config } = opened;
+  const scope = queueScope(config);
+  let lease, heartbeat;
   try {
-    const until = Date.now() + 6 * 3600000;
+    const caller = callerHash();
+    if (expected && expected !== scope) return;
+    if (values.stop) return store.stopObserver(caller);
+    const enabledAt = store.activateObserver(caller);
+    if (values.background) return await ensureObserver(store, scope);
+    if (!values.once) {
+      lease = store.acquireObserver(caller);
+      if (!lease) return;
+      // Renew independently of potentially slow CLI and network reads.
+      function renew() {
+        try {
+          if (sameTarget(scope)) {
+            if (lease.renew()) return;
+            // An expired lease can recover automatically. A stopped or
+            // replaced observer must retire without reclaiming ownership.
+            if (lease.release().changes) process.exit(1);
+            process.exit(0);
+          }
+        } catch {
+          process.exit(1);
+        }
+        lease.release();
+        process.exit(0);
+      }
+      renew();
+      heartbeat = setInterval(renew, 3000);
+    }
     let misses = 0;
-    do {
-      const current = readConfig();
-      if (!current || queueScope(current) !== scope) break;
-      const stats = await observePass(store).catch(() => ({
+    while (sameTarget(scope)) {
+      const stats = await observePass(store, enabledAt).catch(() => ({
         bound: false,
         verified: 0,
       }));
       await flushStore(store);
       if (values.once) {
         console.log(JSON.stringify(stats));
-        break;
+        return;
       }
-      misses = stats.bound ? 0 : misses + 1;
-      if (misses >= 20) break;
+      misses = stats.bound ? 0 : Math.min(4, misses + 1);
       await delay(Math.min(30000, 5000 * 2 ** misses));
-    } while (Date.now() < until);
+    }
   } finally {
+    clearInterval(heartbeat);
+    lease?.release();
     store.db.close();
   }
 }
@@ -1488,7 +1622,8 @@ function help() {
   console.log(`Usage: orca-otel <command> [options]
 
 Coordinator telemetry commands:
-  observe        Follow the local coordinator's bound Run [--background | --once]
+  ensure         Start or reuse this local coordinator's background observer
+  observe        Follow the local coordinator's bound Run [--background | --once | --stop]
   op-start       Start an explicit coordinator operation root [--at <ms>] [--json]
   Wrapped commands preserve native output. Pass --json for telemetry.
   worker-start   Run 'orca orchestration worker-start' and bind its receipt [--op <id>]
@@ -1508,6 +1643,23 @@ try {
     case "-h":
     case "--help":
       help();
+      break;
+    case "monitor": {
+      if (!process.channel) throw Error("Internal command");
+      const [expected] = await once(process, "message");
+      process.on("disconnect", () => process.exit(0));
+      try {
+        await handleObserve([], expected);
+      } finally {
+        if (process.connected) process.disconnect();
+      }
+      break;
+    }
+    case "supervise":
+      await supervise();
+      break;
+    case "ensure":
+      await handleObserve(["--background", ...rest]);
       break;
     case "observe":
       await handleObserve(rest);

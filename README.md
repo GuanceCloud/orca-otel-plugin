@@ -447,24 +447,50 @@ isolated configuration, install from that directory using
 `bash install-release.sh ./orca-otel-plugin-v0.1.3.tar.gz --no-config`.
 Review the fingerprint and approve explicitly as described above.
 
-Start this command once from the **local coordinator's startup workflow**,
-with the caller identity and matching IDE launcher inherited from Orca.
-The installer leaves your coordinator instructions and shell unchanged.
+Add the following line once to the **local coordinator's startup and resume
+workflow**. Run it inside the coordinator, with its injected caller identity
+and the matching Orca launcher. Leave ordinary dispatch commands unchanged.
 
 ```bash
-otel="$HOME/.config/orca-otel-plugin/bin/orca-otel"
-"$otel" observe --background
+"$HOME/.config/orca-otel-plugin/bin/orca-otel" ensure
 ```
 
-A supervisor can instead run `"$otel" observe` in the foreground. Restart
-it with the coordinator. Background mode returns immediately, runs up to
-six hours and stops after 20 consecutive unbound or unavailable Run reads,
-on disablement or on a destination change. It can start before the first
-dispatch. Use one instance per coordinator. Both modes share these lifetime limits. No `workers` setting, Run ID,
-operation commands, JSON launch mode or manual settlement is needed.
-Installation alone cannot activate this path. The 1.4.299 plugin API has no
-dispatch subscription or coordinator identity. A pane event's session ID
-is a resume identifier.
+For a coordinator that follows written instructions, use this text.
+
+> At coordinator startup and resume, run `"$HOME/.config/orca-otel-plugin/bin/orca-otel" ensure` once. Continue with ordinary Orca commands even if telemetry is unavailable.
+
+`ensure` and `observe --background` share a single observer per caller and
+destination. After `{"ready":true}`, dispatch immediately. This confirms a
+durable activation time and a live local observer. It does not wait for a
+bound Run, a CLI read or network delivery. Startup confirmation waits up
+to five seconds. The observer has no six-hour cutoff. A supervisor restarts
+a crashed observer with backoff. Repeating `ensure` also recovers a dead or
+expired observer after a restart. A system reboot or loss of the supervisor
+requires the startup or resume step again. Use `observe` in the foreground
+if your workflow already supervises the process.
+
+Use `orca-otel observe --stop` from the same coordinator at shutdown to
+retire the local observer. Its next heartbeat detects the stop within about
+three seconds. Disabling collection or changing destinations also retires it.
+Run `ensure` after reconfiguration. Without a shutdown step, an idle observer
+can continue checking for the caller's bound Run every 30 seconds.
+
+The installer leaves coordinator instructions, shell and host settings
+unchanged. Orca 1.4.299 has no public coordinator startup callback. Its
+`coordinator-start` command is retired, and `agent hooks` manages status
+hooks. A pane session ID is a resume identifier. Installation alone cannot
+activate this path. No `workers` setting, Run ID, operation commands, JSON
+launch mode or manual settlement is needed.
+
+**First activation and recovery.** The first observer command for this
+destination and caller stores its activation time before querying Orca.
+Already completed tasks are skipped unless the exact dispatch is pending
+under an existing binding. A whole-second timestamp overlapping activation
+is retained because the host cannot order those events within the second.
+This can include a task completed less than a second before startup.
+In-flight tasks and completions during downtime remain eligible. Restarts
+and Run changes preserve the boundary. A fresh queue, endpoint, header set
+or caller gets a new boundary.
 
 The observer uses local `run-current`, then only `task-list --run <bound-id>
 --brief --full --json`. It checks the latest `dispatch-show --task` against
@@ -474,12 +500,16 @@ timestamps. Full JSON responses can contain unrelated fields. Only
 metadata participates in observation. No inbox, global inventory,
 remote workers, nested dispatches or provider data are used. The latest
 dispatch for a task is the only one discoverable by this method. Removed
-records, missing local or creator evidence, tasks created over seven days
+records, missing local or creator evidence, tasks completed over seven days
 ago, invalid durations and missing terminal timestamps cannot be recovered.
 A previous Run must still be bound to resume verification after restart.
 
 Each read has a ten-second deadline and a 4 MiB output limit. At most two
-lookups run concurrently and each pass checks up to twelve tasks. Passes
+lookups run concurrently. Each pass checks up to twelve candidates,
+alternating newest and least recently checked. A proven different creator,
+nested dispatch or remote worker is skipped on subsequent passes for the
+same caller and task projection. Changes to status, dispatch ID or terminal
+timestamp allow another check. Missing evidence stays retryable. Passes
 wait at least five seconds. Pending verification uses a durable hash,
 a one-minute lease and exponential backoff capped at one minute. Only the
 original destination can resume it. Restarting the observer rediscovers
@@ -494,6 +524,8 @@ the matching Orca CLI. Start the observer above and use the normal
 coordinator entry point, for example with a synthetic task in a test workspace.
 
 ```bash
+otel="$HOME/.config/orca-otel-plugin/bin/orca-otel"
+"$otel" ensure
 orca orchestration worker-start --spec "Report a synthetic success" --worktree current --agent codex
 "$otel" status --json
 ```
@@ -508,9 +540,9 @@ the root span ID as the child's parent, and two scope-specific duration
 points. Separate `pane_activity` traces remain independent. Do not sum
 these scopes as requests. `"$otel" observe --once` is a diagnostic pass
 that prints only `bound` and the newly verified count. Replaying a settled task
-must produce no new signals. `pendingVerification` counts candidates awaiting
-evidence, including those rejected for lack of ownership. A zero count alone
-does not demonstrate delivery.
+must produce no new signals. In `status --json`, `observer` reports
+`ready`, `starting` or `inactive`. The `pendingVerification` count includes
+candidates awaiting evidence. A zero count alone does not demonstrate delivery.
 
 ### Explicit operation workflow
 
