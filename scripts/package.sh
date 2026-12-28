@@ -12,6 +12,8 @@ cp src/*.ts "$tmp/$name/plugin/src/"
 cp orca-plugin.json "$tmp/$name/plugin/"
 cp scripts/cli.mjs scripts/install.mjs scripts/orca-otel.mjs "$tmp/$name/scripts/"
 cp README.md "$tmp/$name/"
+mkdir "$tmp/$name/docs"
+cp docs/product-research.md "$tmp/$name/docs/"
 cp scripts/install-release.sh dist/install-release.sh
 cp scripts/install.sh dist/install.sh
 cp scripts/install.ps1 scripts/install-release.ps1 dist/

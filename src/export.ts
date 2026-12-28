@@ -60,7 +60,12 @@ export function encodeTrace(
       ...(span.parentSpanId
         ? [field(4, Buffer.from(span.parentSpanId, "hex"))]
         : []),
-      field(5, "invoke_agent"),
+      field(
+        5,
+        span.fields["orca.scope"] === "worker_dispatch"
+          ? `worker (${executor(span.fields["orca.executor"])})`
+          : "invoke_agent",
+      ),
       scalar(6, 1),
       fixed(7, span.start),
       fixed(8, span.end),
@@ -105,6 +110,13 @@ export function parseMeta(
       !/^[a-f0-9]{64}$/.test(record.opHash)
     )
       throw Error("Invalid coordinator operation metadata");
+    if (record.taskHash != null || record.runHash != null)
+      for (const key of ["taskHash", "runHash"])
+        if (
+          typeof record[key] !== "string" ||
+          !/^[a-f0-9]{64}$/.test(record[key])
+        )
+          throw Error("Invalid task metadata");
     return record as JobMeta;
   }
   if (record.kind === "worker_dispatch") {
@@ -162,6 +174,13 @@ export function encode(
       "gen_ai.operation.name": "invoke_agent",
       "orca.scope": scopeTag,
       "orca.operation.id": meta.opHash,
+      ...(meta.taskHash && meta.runHash
+        ? {
+            "orca.task.id": meta.taskHash,
+            "orca.run.id": meta.runHash,
+            "orca.timing.basis": "task_creation_to_completion",
+          }
+        : {}),
       "orca.outcome": outcome,
       status,
       final_status,
@@ -180,6 +199,7 @@ export function encode(
       "orca.run.id": meta.runHash,
       "orca.task.id": meta.taskHash,
       "orca.dispatch.id": meta.dispatchHash,
+      "orca.executor": executor(activity.executor),
       "orca.timing.basis": "dispatch_to_settlement",
       "orca.settlement.source": meta.settlementSource,
       "orca.outcome": outcome,

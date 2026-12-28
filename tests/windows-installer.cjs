@@ -338,7 +338,7 @@ async function exercise(t, launcher) {
   await run(
     0,
     github,
-    "0.1.3-rc.2",
+    "0.1.3",
     "--oss-endpoint",
     base + "/releases",
     ...flags,
@@ -346,7 +346,7 @@ async function exercise(t, launcher) {
   );
   assert(
     requests.includes(
-      "/releases/download/v0.1.3-rc.2/orca-otel-plugin-v0.1.3-rc.2.tar.gz",
+      "/releases/download/v0.1.3/orca-otel-plugin-v0.1.3.tar.gz",
     ),
   );
   assert.equal(read().headers["X-Token"], token);
@@ -399,14 +399,14 @@ async function exercise(t, launcher) {
   await run(
     0,
     oss,
-    "v0.1.3-rc.2",
+    "v0.1.3",
     "--oss-endpoint=" + base + "/mirror",
     "--enable",
     ...approve,
   );
   assert(
     requests.includes(
-      "/mirror/agent_plugins/orca-otel-plugin/orca-otel-plugin-v0.1.3-rc.2.tar.gz",
+      "/mirror/agent_plugins/orca-otel-plugin/orca-otel-plugin-v0.1.3.tar.gz",
     ),
   );
   assert.equal(read().enabled, true);

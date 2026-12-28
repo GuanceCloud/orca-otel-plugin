@@ -44,9 +44,9 @@ function extract(archive) {
     const path = entry.slice(name.length + 1);
     offset += 512;
     if (h[156] === 53 && !length &&
-        ["", "plugin/", "plugin/src/", "scripts/"].includes(path)) continue;
+        ["", "plugin/", "plugin/src/", "scripts/", "docs/"].includes(path)) continue;
     if (![0, 48].includes(h[156]) || offset + length > tar.length ||
-        !/^(README\.md|scripts\/(install|cli|orca-otel)\.mjs|plugin\/(orca-plugin\.json|src\/[a-z][a-z0-9-]*\.ts))$/.test(path) ||
+        !/^(README\.md|docs\/product-research\.md|scripts\/(install|cli|orca-otel)\.mjs|plugin\/(orca-plugin\.json|src\/[a-z][a-z0-9-]*\.ts))$/.test(path) ||
         /\/(con|prn|aux|nul|com\d|lpt\d)\./i.test(path)) throw Error();
     const file = join(root, path);
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });

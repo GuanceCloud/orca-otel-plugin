@@ -254,7 +254,8 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
   const rootAttrs = attrs(rootSpan.attributes);
 
   assert.equal(rootSpan.name, "invoke_agent");
-  assert.equal(childSpan.name, "invoke_agent");
+  assert.equal(childSpan.name, "worker (unknown)");
+  assert.equal(childAttrs["orca.executor"], "unknown");
   assert.equal(rootSpan.parentSpanId?.length ?? 0, 0);
   assert.equal(
     Buffer.from(childSpan.traceId).toString("hex"),
@@ -293,6 +294,10 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
     .metrics[0];
   const rootMetric = decodeMetrics(rootMetricReq.body)[0].scopeMetrics[0]
     .metrics[0];
+  assert.equal(
+    attrs(childMetric.histogram.dataPoints[0].attributes)["orca.executor"],
+    undefined,
+  );
   assert.equal(childMetric.name, "gen_ai.workflow.duration");
   assert.equal(rootMetric.name, "gen_ai.workflow.duration");
   assert.equal(childMetric.histogram.dataPoints[0].sum, 0.5);
@@ -1423,7 +1428,17 @@ test("concurrent delivery replays only the failed trace after restart", async (t
     if (n === 1) res.statusCode = 503;
     res.end();
   });
-  s.orca.setResponses(start);
+  s.orca.setResponses({
+    "worker-start": {
+      body: {
+        ok: true,
+        result: {
+          ...ids,
+          worker: effectiveWorker(ids.dispatchId, "antigravity"),
+        },
+      },
+    },
+  });
   await s.runCli(["op-start", "--at", "100"]);
   await s.runCli(["worker-start", "--json", "--dispatched-at", "200"]);
   const results = await Promise.all([s.runCli(manual), s.runCli(manual)]);
@@ -1442,6 +1457,10 @@ test("concurrent delivery replays only the failed trace after restart", async (t
     ["/v1/traces", "/v1/metrics", "/v1/traces"],
   );
   assert.deepEqual(s.received[0].body, s.received[2].body);
+  assert.equal(
+    decodeTrace(s.received[2].body)[0].scopeSpans[0].spans[0].name,
+    "worker (antigravity)",
+  );
 });
 
 test("a dead wrapper reservation cannot prevent close after restart", async (t) => {
@@ -1460,4 +1479,556 @@ test("a dead wrapper reservation cannot prevent close after restart", async (t) 
   db.close();
   await s.runCli(["op-end"]);
   assert.equal(s.received.length, 2);
+});
+
+function effectiveWorker(dispatchId, agent) {
+  return {
+    dispatchId,
+    startOptions: {
+      agent: "codex",
+      launch: {
+        requested: { agent: "codex" },
+        effective: { agent, model: null },
+      },
+    },
+  };
+}
+
+function nativeReceipts(now = Date.now(), result = "success") {
+  const run_id = "run_PRIVATE",
+    task_id = "task_PRIVATE",
+    id = "ctx_PRIVATE";
+  const created_at = now - 12000,
+    dispatched_at = now - 10000,
+    completed_at = now - 1000;
+  const status = result === "success" ? "completed" : "failed";
+  const receipt = (result) => ({ body: { ok: true, result } });
+  return {
+    "run-current": receipt({
+      run: { id: run_id, legacy: 0, objective: "PRIVATE" },
+    }),
+    "task-list": receipt({
+      runId: run_id,
+      tasks: [
+        {
+          id: task_id,
+          run_id,
+          created_at,
+          completed_at: completed_at - 100,
+          status,
+          spec: "PRIVATE",
+          result: "PRIVATE",
+        },
+      ],
+    }),
+    "dispatch-show": receipt({
+      dispatch: {
+        id,
+        task_id,
+        run_id,
+        creator_orca_session_id: "PRIVATE-COORD-SESSION",
+        depth: 1,
+        creator_dispatch_id: null,
+        dispatched_at,
+        completed_at,
+        status,
+      },
+    }),
+    "worker-show": receipt({
+      dispatch: {
+        id,
+        taskId: task_id,
+        runId: run_id,
+        status,
+        dispatchedAt: dispatched_at,
+        completedAt: completed_at,
+        terminationReason: result === "cancel" ? "stopped" : null,
+        hostScope: { kind: "local", hostId: "local" },
+      },
+      projection: { provider: null },
+      worker: {
+        ...effectiveWorker(id, "codex"),
+        state: status === "completed" ? "succeeded" : "failed",
+        stage: "settled",
+      },
+    }),
+  };
+}
+const observe = ["observe", "--once"];
+async function activatedSandbox(t) {
+  const s = await setupSandbox(t);
+  await s.runCli(observe);
+  const db = new DatabaseSync(s.dbPath);
+  db.exec("UPDATE coord_observers SET enabled_at=enabled_at-60000");
+  db.close();
+  return s;
+}
+function retryNow(s) {
+  const db = new DatabaseSync(s.dbPath);
+  db.exec(
+    "UPDATE coord_observations SET due=0 WHERE attempts>0 AND due<9007199254740991",
+  );
+  db.close();
+}
+
+test("ordinary native dispatch recovered from an owned Run, slow show, concurrent observers and restart", async (t) => {
+  const s = await activatedSandbox(t),
+    now = Date.now(),
+    data = nativeReceipts(now);
+  data["worker-start"] = { body: { ok: true, result: {} } };
+  data["worker-show"].delay = 4900;
+  s.orca.setResponses(data);
+  await exec(
+    s.orca.stub,
+    ["orchestration", "worker-start", "--spec", "PRIVATE"],
+    { env: s.env },
+  );
+  const results = await Promise.all([s.runCli(observe), s.runCli(observe)]);
+  assert.equal(
+    results.reduce((n, r) => n + JSON.parse(r.stdout).verified, 0),
+    1,
+  );
+  await s.runCli(observe);
+  const calls = s.orca.calls();
+  assert.equal(calls.filter((c) => c[1] === "worker-start").length, 1);
+  assert.equal(calls.filter((c) => c[1] === "worker-show").length, 1);
+  for (const c of calls.filter((call) => call[1] !== "worker-start")) {
+    assert(
+      ["run-current", "task-list", "dispatch-show", "worker-show"].includes(
+        c[1],
+      ),
+    );
+    assert.equal(c[c.indexOf("--environment") + 1], "local");
+    if (c[1] === "task-list")
+      assert.equal(c[c.indexOf("--run") + 1], "run_PRIVATE");
+  }
+  assert.equal(s.received.length, 4);
+  const spans = s.received
+    .filter((r) => r.url === "/v1/traces")
+    .map((r) => decodeTrace(r.body)[0].scopeSpans[0].spans[0]);
+  const parent = spans.find((x) => !x.parentSpanId?.length),
+    child = spans.find((x) => x.parentSpanId?.length);
+  assert.equal(parent.name, "invoke_agent");
+  assert.equal(child.name, "worker (codex)");
+  assert.equal(attrs(child.attributes)["orca.executor"], "codex");
+  assert.equal(
+    attrs(child.attributes)["gen_ai.operation.name"],
+    "invoke_agent",
+  );
+  assert.equal(attrs(parent.attributes)["orca.executor"], undefined);
+  for (const r of s.received.filter((r) => r.url === "/v1/traces")) {
+    const resource = attrs(decodeTrace(r.body)[0].resource.attributes);
+    assert.equal(resource.agent_runtime, "orca");
+    assert.equal(resource["gen_ai.agent.name"], "orca_coord_test");
+  }
+  assert.deepEqual(parent.traceId, child.traceId);
+  assert.deepEqual(parent.spanId, child.parentSpanId);
+  assert.equal(
+    attrs(parent.attributes)["orca.timing.basis"],
+    "task_creation_to_completion",
+  );
+  assert.equal(String(parent.endTimeUnixNano), String(now - 1100) + "000000");
+  assert.equal(String(child.startTimeUnixNano), String(now - 10000) + "000000");
+  assert.equal(String(child.endTimeUnixNano), String(now - 1000) + "000000");
+  for (const b of [
+    ...s.received.map((r) => r.body),
+    readFileSync(s.dbPath),
+    ...results.flatMap((r) => [r.stdout, r.stderr]),
+  ])
+    assert(!b.includes("PRIVATE"));
+});
+
+test("timeout stays pending, scoped restart recovers automatically and pins the original destination", async (t) => {
+  const s = await activatedSandbox(t),
+    data = nativeReceipts();
+  data["worker-show"].delay = 12000;
+  s.orca.setResponses(data);
+  const observer = execFile(process.execPath, [cliEntry, "observe"], {
+    env: s.env,
+  });
+  t.after(() => observer.kill());
+  for (
+    let i = 0;
+    i < 200 && !s.orca.calls().some((c) => c[1] === "worker-show");
+    i++
+  )
+    await delay(50);
+  assert(s.orca.calls().some((c) => c[1] === "worker-show"));
+  await delay(10500);
+  observer.kill();
+  assert.equal(s.received.length, 0);
+  const db = new DatabaseSync(s.dbPath);
+  assert.equal(
+    db.prepare("SELECT attempts FROM coord_observations").get().attempts,
+    1,
+  );
+  db.close();
+  delete data["worker-show"].delay;
+  s.orca.setResponses(data);
+  const config = readFileSync(s.configPath);
+  writeFileSync(
+    s.configPath,
+    JSON.stringify({ ...JSON.parse(config), queueId: "other" }),
+  );
+  await delay(2000);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 0);
+  writeFileSync(s.configPath, config);
+  const resumed = execFile(process.execPath, [cliEntry, "observe"], {
+    env: s.env,
+  });
+  t.after(() => resumed.kill());
+  for (let i = 0; i < 200 && s.received.length < 4; i++) await delay(50);
+  await delay(150);
+  resumed.kill();
+  assert.equal(s.received.length, 4);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 4);
+});
+
+test("unbound, remote, unrelated creators, conflicting and nonterminal receipts never settle", async (t) => {
+  const s = await activatedSandbox(t);
+  await assert.rejects(
+    s.runCli(observe, { env: { ...s.env, ORCA_TERMINAL_HANDLE: "" } }),
+  );
+  await assert.rejects(
+    s.runCli(observe, { env: { ...s.env, ORCA_ENVIRONMENT: "remote" } }),
+  );
+  assert.equal(s.orca.calls().length, 1);
+  await s.runCli(observe);
+  assert.deepEqual(
+    s.orca.calls().map((c) => c[1]),
+    ["run-current", "run-current"],
+  );
+  const now = Date.now();
+  for (const patch of [
+    (d) => (d["task-list"].body.result.runId = "other"),
+    (d) =>
+      (d["dispatch-show"].body.result.dispatch.creator_orca_session_id =
+        "other"),
+    (d) =>
+      (d["dispatch-show"].body.result.dispatch.creator_dispatch_id =
+        "ctx_other"),
+    (d) => (d["worker-show"].body.result.dispatch.hostScope.kind = "ssh"),
+    (d) => (d["worker-show"].body.result.dispatch.taskId = "task_other"),
+    (d) => (d["worker-show"].body.result.dispatch.completedAt = null),
+    (d) => (d["worker-show"].body.result.worker.state = "running"),
+    (d) => (d["worker-show"].body.result.dispatch.terminationReason = "lost"),
+  ]) {
+    const data = nativeReceipts(now);
+    patch(data);
+    // A changed Task projection invalidates a definitive foreign verdict.
+    data["task-list"].body.result.tasks[0].completed_at -=
+      s.orca.calls().length;
+    s.orca.setResponses(data);
+    retryNow(s);
+    await s.runCli(observe);
+    assert.equal(s.received.length, 0);
+  }
+  retryNow(s);
+  s.orca.setResponses(nativeReceipts(now));
+  await s.runCli(observe);
+  assert.equal(s.received.length, 4);
+});
+
+for (const [result, outcome] of [
+  ["failure", "failure"],
+  ["cancel", "cancellation"],
+])
+  test("native verified " + result, async (t) => {
+    const s = await activatedSandbox(t);
+    s.orca.setResponses(nativeReceipts(Date.now(), result));
+    await s.runCli(observe);
+    assert.equal(s.received.length, 4);
+    for (const r of s.received.filter((r) => r.url === "/v1/traces"))
+      assert.equal(
+        attrs(decodeTrace(r.body)[0].scopeSpans[0].spans[0].attributes)[
+          "orca.outcome"
+        ],
+        outcome,
+      );
+  });
+
+test("explicit late child uses its original parent during automatic native recovery", async (t) => {
+  const s = await setupSandbox(t);
+  const now = Date.now();
+  const data = nativeReceipts(now);
+  data["worker-start"] = {
+    body: {
+      ok: true,
+      result: {
+        runId: "run_PRIVATE",
+        taskId: "task_PRIVATE",
+        dispatchId: "ctx_PRIVATE",
+      },
+    },
+  };
+  s.orca.setResponses(data);
+  await s.runCli(["op-start", "--at", String(now - 15000)]);
+  await s.runCli([
+    "worker-start",
+    "--json",
+    "--dispatched-at",
+    String(now - 10000),
+  ]);
+  await s.runCli(["op-end", "--allow-pending", "--at", String(now - 5000)]);
+  assert.equal(s.received.length, 2);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 4);
+  const spans = s.received
+    .filter((r) => r.url === "/v1/traces")
+    .map((r) => decodeTrace(r.body)[0].scopeSpans[0].spans[0]);
+  assert.deepEqual(spans[0].spanId, spans[1].parentSpanId);
+  assert.deepEqual(spans[0].traceId, spans[1].traceId);
+  assert.equal(attrs(spans[0].attributes)["orca.timing.basis"], undefined);
+  data["worker-show"].delay = 4900;
+  s.orca.setResponses(data);
+  const replay = await s.runCli([
+    "worker-settle",
+    "--dispatch",
+    "ctx_PRIVATE",
+    "--from-show",
+    "--json",
+  ]);
+  assert.equal(JSON.parse(replay.stdout).idempotent, true);
+  assert.equal(s.received.length, 4);
+  assert.equal(s.orca.calls().filter((c) => c[1] === "worker-start").length, 1);
+});
+
+test("activation suppresses historical completions for each destination and caller, including after restart", async (t) => {
+  const s = await setupSandbox(t);
+  s.orca.setResponses(nativeReceipts(Date.now() - 30000));
+  await s.runCli(observe);
+  const db = new DatabaseSync(s.dbPath);
+  const boundary = () =>
+    db
+      .prepare("SELECT enabled_at FROM coord_observers ORDER BY rowid LIMIT 1")
+      .get().enabled_at;
+  const first = boundary();
+  await s.runCli(observe);
+  assert.equal(boundary(), first);
+  await s.runCli(observe, {
+    env: { ...s.env, ORCA_AGENT_SESSION_ID: "PRIVATE-other" },
+  });
+  writeFileSync(
+    s.configPath,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(s.configPath)),
+      queueId: "second",
+    }),
+  );
+  await s.runCli(observe);
+  assert.equal(db.prepare("SELECT count(*) n FROM coord_observers").get().n, 3);
+  db.close();
+  assert(!s.orca.calls().some((c) => c[1] === "dispatch-show"));
+  assert.equal(s.received.length, 0);
+});
+
+test("whole second completion overlapping activation remains eligible after downtime", async (t) => {
+  const s = await setupSandbox(t);
+  await s.runCli(observe);
+  const db = new DatabaseSync(s.dbPath);
+  const boundary = db
+    .prepare("SELECT enabled_at FROM coord_observers")
+    .get().enabled_at;
+  db.close();
+  const data = nativeReceipts(boundary + 1000);
+  const utc = new Date(boundary).toISOString().slice(0, 19).replace("T", " ");
+  data["task-list"].body.result.tasks[0].completed_at = utc;
+  data["dispatch-show"].body.result.dispatch.completed_at = utc;
+  data["worker-show"].body.result.dispatch.completedAt = utc;
+  s.orca.setResponses(data);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 4);
+});
+
+test("ensure is ready before dispatch, singleton across concurrent starts and supervised after crash", async (t) => {
+  const s = await setupSandbox(t);
+  const results = await Promise.all([
+    s.runCli(["ensure"]),
+    s.runCli(["observe", "--background"]),
+    s.runCli(["ensure"]),
+  ]);
+  for (const r of results) assert.equal(JSON.parse(r.stdout).ready, true);
+  const db = new DatabaseSync(s.dbPath);
+  db.exec("PRAGMA busy_timeout=2000");
+  const row = () => db.prepare("SELECT * FROM coord_observers").get();
+  const original = row();
+  assert.equal(original.ready, 1);
+  await s.runCli(["ensure"]);
+  assert.equal(row().owner, original.owner);
+  for (let i = 0; i < 60 && !s.orca.calls().length; i++) await delay(50);
+  await delay(200);
+  assert.equal(s.orca.calls().length, 1);
+  assert.equal(s.orca.calls()[0][1], "run-current");
+  process.kill(original.pid, "SIGKILL");
+  for (
+    let i = 0;
+    i < 100 && (row().owner === original.owner || !row().ready);
+    i++
+  )
+    await delay(50);
+  assert.notEqual(row().owner, original.owner);
+  assert.equal(row().ready, 1);
+  assert.equal(row().enabled_at, original.enabled_at);
+  db.exec("UPDATE coord_observers SET expires=0");
+  const expired = row();
+  await s.runCli(["ensure"]);
+  assert.notEqual(row().owner, expired.owner);
+  assert.equal(row().enabled_at, original.enabled_at);
+  writeFileSync(s.configPath, JSON.stringify({ enabled: false }));
+  for (let i = 0; i < 100 && row().ready; i++) await delay(50);
+  assert.equal(row().ready, 0);
+  db.close();
+});
+
+test("foreign evidence is cached by caller and projection without starving newest tasks", async (t) => {
+  const s = await activatedSandbox(t);
+  const data = nativeReceipts();
+  const tasks = data["task-list"].body.result.tasks;
+  const original = tasks[0];
+  const projected = data["dispatch-show"].body.result.dispatch;
+  projected.creator_orca_session_id = "PRIVATE-other";
+  s.orca.setResponses(data);
+  await s.runCli(observe);
+  await s.runCli(observe);
+  assert.equal(
+    s.orca.calls().filter((c) => c[1] === "dispatch-show").length,
+    1,
+  );
+  assert.equal(s.received.length, 0);
+  const db = new DatabaseSync(s.dbPath);
+  assert.equal(
+    db.prepare("SELECT count(*) n FROM coord_observations").get().n,
+    0,
+  );
+  db.close();
+  projected.creator_orca_session_id = "PRIVATE-COORD-SESSION";
+  original.completed_at++;
+  for (let i = 1; i <= 25; i++)
+    tasks.unshift({
+      ...original,
+      id: "task_" + i,
+      created_at: original.created_at - i,
+    });
+  s.orca.setResponses(data);
+  const before = s.orca.calls().length;
+  await s.runCli(observe);
+  const queries = s.orca
+    .calls()
+    .slice(before)
+    .filter((c) => c[1] === "dispatch-show");
+  assert.equal(queries.length, 12);
+  assert(queries.slice(0, 2).some((call) => call[3] === "task_PRIVATE"));
+  assert.equal(s.received.length, 4);
+});
+
+test("first pass adopts a live task and resumes its completion during downtime", async (t) => {
+  const s = await setupSandbox(t);
+  const data = nativeReceipts();
+  const task = data["task-list"].body.result.tasks[0];
+  const dispatch = data["dispatch-show"].body.result.dispatch;
+  const shown = data["worker-show"].body.result;
+  task.completed_at = dispatch.completed_at = shown.dispatch.completedAt = null;
+  task.status = dispatch.status = shown.dispatch.status = "dispatched";
+  task.dispatch_id = dispatch.id;
+  shown.worker.state = "running";
+  s.orca.setResponses(data);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 0);
+  const status = JSON.parse((await s.runCli(["status", "--json"])).stdout);
+  assert.equal(status.pendingDispatches, 1);
+  task.completed_at =
+    dispatch.completed_at =
+    shown.dispatch.completedAt =
+      Date.now();
+  task.status = dispatch.status = shown.dispatch.status = "completed";
+  shown.worker.state = "succeeded";
+  delete task.dispatch_id;
+  s.orca.setResponses(data);
+  await delay(2100);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 4);
+  await s.runCli(observe);
+  assert.equal(s.received.length, 4);
+});
+
+test("worker-show executor is bounded, independently verified and frozen on replay", async (t) => {
+  const s = await setupSandbox(t);
+  await s.runCli(["op-start", "--at", "100"]);
+  for (const [index, [initial, actual, expected]] of [
+    [undefined, "codex", "codex"],
+    ["antigravity", "codex", "unknown"],
+    [undefined, undefined, "unknown"],
+    [undefined, "codex\nPRIVATE", "unknown"],
+    [undefined, { agent: "PRIVATE" }, "unknown"],
+    [undefined, "antigravity", "antigravity"],
+  ].entries()) {
+    const dispatchId = "ctx_" + index;
+    const worker = effectiveWorker(dispatchId, actual);
+    worker.startOptions.launch.effective.model = "PRIVATE-model";
+    s.orca.setResponses({
+      "worker-start": {
+        body: {
+          ok: true,
+          result: {
+            ...ids,
+            dispatchId,
+            worker: effectiveWorker(dispatchId, initial),
+          },
+        },
+      },
+      "worker-show": {
+        body: {
+          ok: true,
+          result: {
+            worker,
+            dispatch: {
+              id: dispatchId,
+              taskId: ids.taskId,
+              runId: ids.runId,
+              status: "completed",
+              completedAt: 500,
+            },
+          },
+        },
+      },
+    });
+    await s.runCli(["worker-start", "--json", "--dispatched-at", "200"]);
+    const settle = [
+      "worker-settle",
+      "--dispatch",
+      dispatchId,
+      "--from-show",
+      "--json",
+    ];
+    await s.runCli(settle);
+    await s.runCli(settle);
+    const traces = s.received.filter((r) => r.url === "/v1/traces");
+    assert.equal(traces.length, index + 1);
+    const span = decodeTrace(traces.at(-1).body)[0].scopeSpans[0].spans[0];
+    assert.equal(span.name, "worker (" + expected + ")");
+    assert.equal(attrs(span.attributes)["orca.executor"], expected);
+  }
+  for (const b of [readFileSync(s.dbPath), ...s.received.map((r) => r.body)])
+    assert(!b.includes("PRIVATE"));
+});
+
+test("legacy pending dispatch and queued trace upgrade without executor evidence", async (t) => {
+  const s = await setupSandbox(t, (_req, res, n) => {
+    if (n === 1) res.statusCode = 503;
+    res.end();
+  });
+  s.orca.setResponses(start);
+  await s.runCli(["op-start", "--at", "100"]);
+  await s.runCli(["worker-start", "--json", "--dispatched-at", "200"]);
+  const db = new DatabaseSync(s.dbPath);
+  db.exec("ALTER TABLE coord_dispatches DROP COLUMN executor");
+  await s.runCli(manual);
+  db.exec("UPDATE jobs SET executor=NULL,due=0");
+  db.close();
+  await s.runCli(["flush"]);
+  const span = decodeTrace(s.received.at(-1).body)[0].scopeSpans[0].spans[0];
+  assert.equal(span.name, "worker (unknown)");
+  assert.equal(attrs(span.attributes)["orca.executor"], "unknown");
 });

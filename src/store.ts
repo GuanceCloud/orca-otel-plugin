@@ -18,6 +18,8 @@ export type SettlementSource =
 export type JobMeta =
   | {
       kind: "coordinator_operation";
+      taskHash?: string;
+      runHash?: string;
       opHash: string;
       errorKind?: string;
     }
@@ -66,6 +68,11 @@ export class Store {
     tries INTEGER DEFAULT 0, due INTEGER DEFAULT 0, owner TEXT, created INTEGER,
     PRIMARY KEY(pane,start,signal));
   CREATE INDEX IF NOT EXISTS due_idx ON jobs(due);
+  CREATE TABLE IF NOT EXISTS coord_observers(identity TEXT PRIMARY KEY, enabled_at INTEGER NOT NULL,
+    pid INTEGER, owner TEXT, expires INTEGER DEFAULT 0, ready INTEGER DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS coord_rejections(signature TEXT PRIMARY KEY, touched INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS coord_observations(task_key TEXT PRIMARY KEY, scope TEXT NOT NULL,
+    owner TEXT, attempts INTEGER NOT NULL, due INTEGER NOT NULL, touched INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS coord_ops(op_key TEXT PRIMARY KEY, op_hash TEXT NOT NULL, caller_hash TEXT NOT NULL,
     started_at INTEGER NOT NULL, ended_at INTEGER, max_child_end INTEGER, status TEXT NOT NULL,
     outcome TEXT, touched INTEGER NOT NULL);
@@ -75,9 +82,19 @@ export class Store {
     run_hash TEXT NOT NULL, task_hash TEXT NOT NULL, dispatch_hash TEXT NOT NULL,
     dispatched_at INTEGER NOT NULL, settled_at INTEGER, status TEXT NOT NULL,
     outcome TEXT, settlement_source TEXT, error_kind TEXT, touched INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS task_hash_idx ON coord_dispatches(run_hash,task_hash);
+  CREATE INDEX IF NOT EXISTS dispatch_hash_idx ON coord_dispatches(dispatch_hash);
   `);
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (
+        !this.db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('coord_dispatches') WHERE name='executor'",
+          )
+          .get()
+      )
+        this.db.exec("ALTER TABLE coord_dispatches ADD COLUMN executor TEXT");
       for (const table of ["panes", "jobs"]) {
         const columns = this.db
           .prepare("SELECT name FROM pragma_table_info(?)")
@@ -112,10 +129,17 @@ export class Store {
     }
     this.prune();
   }
+  matchesScope(scope: string) {
+    return this.prefix === scope + ":";
+  }
   prune() {
     const before = Date.now() - retention;
     this.db.prepare("DELETE FROM jobs WHERE created<?").run(before);
+    this.db.prepare("DELETE FROM coord_rejections WHERE touched<?").run(before);
     this.db.prepare("DELETE FROM panes WHERE touched<?").run(before);
+    this.db
+      .prepare("DELETE FROM coord_observations WHERE touched<?")
+      .run(before);
     this.db.prepare("DELETE FROM coord_ops WHERE touched<?").run(before);
     this.db.exec(
       "DELETE FROM coord_starts WHERE NOT EXISTS (SELECT 1 FROM coord_ops WHERE coord_ops.op_key=coord_starts.op_key)",
@@ -363,6 +387,275 @@ export class Store {
       .run(token, process.pid);
   }
 
+  // Activation survives restarts and Run changes. A new destination or caller
+  // has a separate boundary. PID liveness is a hint only, never a kill target.
+  activateObserver(caller: string, now = Date.now()) {
+    const key = this.prefix + caller;
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO coord_observers(identity,enabled_at) VALUES(?,?)",
+      )
+      .run(key, now);
+    return Number(
+      this.db
+        .prepare("SELECT enabled_at FROM coord_observers WHERE identity=?")
+        .get(key)?.enabled_at,
+    );
+  }
+
+  observerState(caller: string) {
+    const row = this.db
+      .prepare("SELECT pid,expires,ready FROM coord_observers WHERE identity=?")
+      .get(this.prefix + caller);
+    if (!row?.pid || Number(row.expires) <= Date.now()) return "inactive";
+    try {
+      process.kill(Number(row.pid), 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return "inactive";
+    }
+    return row.ready ? "ready" : "starting";
+  }
+
+  stopObserver(caller: string) {
+    this.db
+      .prepare(
+        "UPDATE coord_observers SET owner=NULL,pid=NULL,ready=0,expires=0 WHERE identity=?",
+      )
+      .run(this.prefix + caller);
+  }
+
+  acquireObserver(caller: string) {
+    const key = this.prefix + caller,
+      owner = randomUUID();
+    const db = this.db;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.observerState(caller) !== "inactive") {
+        db.exec("ROLLBACK");
+        return;
+      }
+      db.prepare(
+        "UPDATE coord_observers SET pid=?,owner=?,expires=?,ready=0 WHERE identity=?",
+      ).run(process.pid, owner, Date.now() + 15000, key);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return {
+      renew: () =>
+        !!db
+          .prepare(
+            "UPDATE coord_observers SET expires=?,ready=1 WHERE identity=? AND owner=? AND expires>?",
+          )
+          .run(Date.now() + 15000, key, owner, Date.now()).changes,
+      release: () =>
+        db
+          .prepare(
+            "UPDATE coord_observers SET pid=NULL,owner=NULL,expires=0,ready=0 WHERE identity=? AND owner=?",
+          )
+          .run(key, owner),
+    };
+  }
+
+  pendingTask(caller: string, runHash: string, taskHash: string) {
+    return !!this.db
+      .prepare(
+        `SELECT 1 FROM coord_dispatches d JOIN coord_ops o ON o.op_key=?||d.op_hash
+      WHERE d.dispatch_key=?||d.dispatch_hash AND o.caller_hash=? AND d.run_hash=? AND d.task_hash=? AND d.status='pending'`,
+      )
+      .get(this.prefix, this.prefix, caller, runHash, taskHash);
+  }
+
+  observationPriority(key: string, rejection: string, now: number) {
+    if (
+      this.db
+        .prepare("SELECT 1 FROM coord_rejections WHERE signature=?")
+        .get(this.prefix + rejection)
+    )
+      return;
+    const row = this.db
+      .prepare(
+        "SELECT scope,due,touched FROM coord_observations WHERE task_key=?",
+      )
+      .get(key);
+    if (!row) return 0;
+    if (row.scope === this.prefix && Number(row.due) <= now)
+      return Number(row.touched);
+  }
+
+  // Only hashes survive a restart. A fresh run-current and scoped task list
+  // supply the lookup keys again. Pin each task to its first destination.
+  claimObservation(key: string, now = Date.now()) {
+    if (!validHash(key)) return;
+    const owner = randomUUID();
+    const row = this.db
+      .prepare(
+        `
+      INSERT INTO coord_observations VALUES(?,?,?,0,?,?)
+      ON CONFLICT(task_key) DO UPDATE SET owner=excluded.owner,
+        due=excluded.due,touched=excluded.touched
+      WHERE scope=excluded.scope AND due<=excluded.touched
+      RETURNING attempts`,
+      )
+      .get(key, this.prefix, owner, now + 60000, now);
+    if (!row) return;
+    return (complete: boolean, rejection?: string) => {
+      if (rejection) {
+        // This creator cannot own this projection. Release the global task
+        // claim so the true owner can still verify it.
+        this.db
+          .prepare("INSERT OR REPLACE INTO coord_rejections VALUES(?,?)")
+          .run(this.prefix + rejection, Date.now());
+        this.db
+          .prepare(
+            "DELETE FROM coord_observations WHERE task_key=? AND owner=?",
+          )
+          .run(key, owner);
+        return;
+      }
+      const attempts = Math.min(6, Number(row.attempts) + 1);
+      this.db
+        .prepare(
+          `UPDATE coord_observations SET attempts=?,due=?,owner=NULL
+        WHERE task_key=? AND scope=? AND owner=?`,
+        )
+        .run(
+          attempts,
+          complete
+            ? Number.MAX_SAFE_INTEGER
+            : Date.now() + Math.min(60000, 1000 * 2 ** attempts),
+          key,
+          this.prefix,
+          owner,
+        );
+    };
+  }
+
+  // Fold verified evidence inside the binding or settlement transaction.
+  // A conflict stays unknown. Never relabel a settled dispatch on replay.
+  private observeExecutor(dispatchHash: string, agent?: string) {
+    if (agent == null) return;
+    const value = executor(agent);
+    this.db
+      .prepare(
+        `UPDATE coord_dispatches SET executor=CASE
+      WHEN executor IS NULL OR executor=? THEN ? ELSE 'unknown' END
+      WHERE dispatch_key=? AND status='pending'`,
+      )
+      .run(value, value, this.prefix + dispatchHash);
+  }
+
+  // A native task is the real parent. Do not change the caller's implicit
+  // operation selection or take ownership from an explicit launch receipt.
+  bindTask(input: {
+    executor?: string;
+    opHash: string;
+    callerHash: string;
+    runHash: string;
+    taskHash: string;
+    dispatchHash: string;
+    startedAt: number;
+    dispatchedAt: number;
+  }) {
+    const {
+      opHash,
+      callerHash,
+      runHash,
+      taskHash,
+      dispatchHash,
+      startedAt,
+      dispatchedAt,
+    } = input;
+    if (
+      ![opHash, callerHash, runHash, taskHash, dispatchHash].every(validHash) ||
+      !validTime(startedAt) ||
+      !validTime(dispatchedAt) ||
+      dispatchedAt < startedAt
+    )
+      return;
+    const db = this.db,
+      now = Date.now();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = db
+        .prepare("SELECT * FROM coord_dispatches WHERE dispatch_hash=?")
+        .all(dispatchHash);
+      if (existing.length) {
+        const row = existing[0];
+        const op = db
+          .prepare(
+            "SELECT caller_hash,started_at FROM coord_ops WHERE op_key=?",
+          )
+          .get(this.prefix + row.op_hash);
+        if (
+          existing.length !== 1 ||
+          row.dispatch_key !== this.prefix + dispatchHash ||
+          row.run_hash !== runHash ||
+          row.task_hash !== taskHash ||
+          op?.caller_hash !== callerHash ||
+          (row.op_hash === opHash &&
+            (row.dispatched_at !== dispatchedAt || op.started_at !== startedAt))
+        ) {
+          db.exec("ROLLBACK");
+          return;
+        }
+        this.observeExecutor(dispatchHash, input.executor);
+        db.exec("COMMIT");
+        return { opHash: String(row.op_hash), native: row.op_hash === opHash };
+      }
+      // A wrapper may be waiting for the very receipt we just observed.
+      const launches = db
+        .prepare(
+          `SELECT pid FROM coord_starts JOIN coord_ops USING(op_key)
+        WHERE caller_hash=?`,
+        )
+        .all(callerHash);
+      for (const launch of launches) {
+        try {
+          process.kill(Number(launch.pid), 0);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") continue;
+        }
+        db.exec("ROLLBACK");
+        return;
+      }
+      const key = this.prefix + opHash;
+      db.prepare(
+        `INSERT OR IGNORE INTO coord_ops(op_key,op_hash,caller_hash,started_at,status,touched)
+        VALUES(?,?,?,?,'open',?)`,
+      ).run(key, opHash, callerHash, startedAt, now);
+      if (
+        !db
+          .prepare(
+            "SELECT 1 FROM coord_ops WHERE op_key=? AND caller_hash=? AND started_at=? AND status='open'",
+          )
+          .get(key, callerHash, startedAt)
+      ) {
+        db.exec("ROLLBACK");
+        return;
+      }
+      db.prepare(
+        `INSERT INTO coord_dispatches(dispatch_key,op_hash,run_hash,task_hash,dispatch_hash,dispatched_at,status,touched)
+        VALUES(?,?,?,?,?,?,'pending',?)`,
+      ).run(
+        this.prefix + dispatchHash,
+        opHash,
+        runHash,
+        taskHash,
+        dispatchHash,
+        dispatchedAt,
+        now,
+      );
+      this.observeExecutor(dispatchHash, input.executor);
+      db.exec("COMMIT");
+      return { opHash, native: true };
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   hasBoundDispatch(dispatchHash: string, opHash?: string) {
     if (
       !validHash(dispatchHash) ||
@@ -383,6 +676,7 @@ export class Store {
   }
 
   bindDispatch(input: {
+    executor?: string;
     opHash: string;
     token: string;
     runHash: string;
@@ -450,6 +744,7 @@ export class Store {
         "pending",
         now,
       );
+      this.observeExecutor(dispatchHash, input.executor);
       db.prepare("UPDATE coord_ops SET touched=? WHERE op_key=?").run(
         now,
         this.prefix + opHash,
@@ -463,6 +758,7 @@ export class Store {
   }
 
   settleDispatch(input: {
+    executor?: string;
     opHash?: string;
     runHash: string;
     taskHash: string;
@@ -554,19 +850,22 @@ export class Store {
         db.exec("ROLLBACK");
         return { ok: false as const, reason: "unknown_operation" as const };
       }
+      this.observeExecutor(dispatchHash, input.executor);
       // Closing freezes membership, not the lifetime of existing dispatches.
-      db.prepare(
-        `UPDATE coord_dispatches
+      const settled = db
+        .prepare(
+          `UPDATE coord_dispatches
          SET status='settled', outcome=?, settlement_source=?, error_kind=?, settled_at=?, touched=?
-         WHERE dispatch_key=?`,
-      ).run(
-        outcome,
-        settlementSource,
-        errorKind ?? null,
-        settledAt,
-        now,
-        this.prefix + dispatchHash,
-      );
+         WHERE dispatch_key=? RETURNING executor`,
+        )
+        .get(
+          outcome,
+          settlementSource,
+          errorKind ?? null,
+          settledAt,
+          now,
+          this.prefix + dispatchHash,
+        );
       db.prepare(
         `UPDATE coord_ops
          SET max_child_end=MAX(COALESCE(max_child_end, 0), ?), touched=?
@@ -582,7 +881,7 @@ export class Store {
         ...(errorKind ? { errorKind } : {}),
       };
       const insert = db.prepare(
-        "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,meta) VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,meta,executor) VALUES(?,?,?,?,?,?,?,?,?)",
       );
       const metaJson = JSON.stringify(meta);
       for (const signal of ["traces", "metrics"] as const)
@@ -595,6 +894,7 @@ export class Store {
           now,
           0,
           metaJson,
+          executor(settled?.executor),
         );
       db.exec("COMMIT");
       return {
@@ -615,6 +915,7 @@ export class Store {
     outcome: CoordinatorOutcome;
     endedAt?: number;
     allowPending?: boolean;
+    task?: { taskHash: string; runHash: string };
   }) {
     const { callerHash, outcome, allowPending } = input;
     if (
@@ -721,6 +1022,7 @@ export class Store {
       ).run(this.prefix.length, this.prefix, opHash);
       const meta: JobMeta = {
         kind: "coordinator_operation",
+        ...input.task,
         opHash,
         ...(outcome !== "success" ? { errorKind: outcome } : {}),
       };
@@ -769,6 +1071,11 @@ export class Store {
         )
         .get(this.prefix.length, this.prefix) as { n: number }
     ).n;
+    const pendingVerification = this.db
+      .prepare(
+        "SELECT count(*) AS n FROM coord_observations WHERE scope=? AND due<?",
+      )
+      .get(this.prefix, Number.MAX_SAFE_INTEGER)?.n;
     const queuedJobs = (
       this.db
         .prepare(
@@ -777,9 +1084,11 @@ export class Store {
         .get(this.prefix.length, this.prefix) as { n: number }
     ).n;
     return {
+      observer: this.observerState(callerHash),
       hasActiveOperation: !!active,
       openOps,
       pendingDispatches,
+      pendingVerification,
       queuedJobs,
     };
   }

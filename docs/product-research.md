@@ -8,7 +8,7 @@ Linux Desktop 1.4.299, updated 2026-12-18 for the native activity candidate. See
 
 Manifest v2 enables a trusted-worker with agent:read. The agent.status.changed event defines window boundaries. Two synchronous hooks observe terminal attempts through agent.launch.before and agent.prompt.before. Both handlers return without rewriting or denying a request. The host passes command, environment and prompt data, which the plugin ignores. Structured routes may bypass both hooks. The runtime installs no tool or history handlers. Delivery order, replay and exactly-once delivery are undocumented. Deactivation can wait up to two seconds.
 
-A prior structured Chat sample received eight working notifications and one done/success. The sessionId matched the underlying thread, and terminalId was missing. No launch, prompt or tool hooks were observed in that chat. The public payload supplies no run, task, dispatch, creator, role or Orca turn ID. Agent lists may contain titles or message excerpts. Worker process accounting and dispatch results have separate lifetimes. No CLI snapshots, private databases, provider logs or transcripts are queried by this plugin. The installation CLI is separate from event processing.
+A prior structured Chat sample received eight working notifications and one done/success. The sessionId matched the underlying thread, and terminalId was missing. No launch, prompt or tool hooks were observed in that chat. The public payload supplies no run, task, dispatch, creator, role or Orca turn ID. Agent lists may contain titles or message excerpts. Worker process accounting and dispatch results have separate lifetimes. The native worker never queries CLI snapshots, private databases, provider logs or transcripts. The installation CLI is separate from event processing.
 
 ## Identity and lifecycle
 
@@ -53,3 +53,46 @@ The Linux desktop test used Connector edfef8e with an isolated HOME and HTTP loo
 The removal matrix in README.md includes synthetic pending jobs, placeholder SQLite sidecars and a separate unrelated file. Before queue isolation, reactivation after Connector configuration removal retried two retained signals. Installer-created queue IDs and destination scoping now separate retained windows and unsent data. In the repeated test the old pair stayed queued while a new interval delivered one pair. Full installer purge after host removal preserved the unrelated file. Linux CLI selection and explicit shim behavior were tested locally. macOS lookup was simulated.
 
 The destination regression uses two loopback HTTP receivers, a CLI stub, the real installer configuration merge, and the native worker module in Node. Two signals fail on the original endpoint. After changing only the endpoint a new pair fails on the second receiver. Editing only X-Token in the retained file isolates both old pairs, even without a queueId change. The next Trace succeeds and its Metric fails. A --no-config update preserves file bytes and retries just that Metric. The test makes all retries eligible and checks payloads and SQLite bytes for synthetic credentials. The token is required in the private configuration and HTTP authentication header.
+
+
+## Coordinator discovery on 1.4.299
+
+Generated plugin declarations expose workspace, editor and agent status
+events. With agent:read the only task projection in agents.list is a title.
+The coordinator's public CLI has a different caller and workspace access.
+The run-current handler resolves the injected session or live terminal.
+A worker-list call without a Run can fall back to all Runs. It is never used.
+The observer supplies the nonlegacy current Run explicitly to task-list and
+uses dispatch-show without a preamble because worker-show exposes the creator
+dispatch ID but lacks the creator session. Only a matching first-level
+creator and local worker projection authorize a native binding.
+
+Task creation and completion are real orchestration boundaries. They do not
+identify an agent turn. Dispatch verification requires matching IDs and
+source timestamps even when the child finishes later. No timing comparison
+or pane activity creates a relationship. Legacy explicit receipts retain
+their operation ownership. Native records cannot be recovered after the
+host loses the current binding or replaces the task's latest dispatch.
+Coordinator tests exercise synthetic public CLI projections on loopback.
+Live coordinator permission and field availability still need confirmation.
+
+
+### Coordinator startup and activation
+
+The 1.4.299 CLI help marks orchestration coordinator-start as retired and
+describes agent hooks as Orca-managed status hooks. The generated host
+event union contains workspace, editor and agent status events. Neither
+the launch nor prompt hook proves that an agent is a coordinator or that
+a worker was created. The host starts trusted plugin code on demand without
+the coordinating caller. No supported startup callback in these surfaces
+can bind the current Run. The installed ensure command therefore runs in
+the coordinator's own startup or resume workflow.
+
+A durable boundary uses the caller hash and destination scope. The
+coordinator obtains a lease before acknowledging readiness and renews
+independently of slow reads. Expiry, owner replacement and process failure
+cannot reset the activation time. A new observer can recover in-flight
+work through the same public projections. Whole-second completion times
+are intervals for eligibility only. Export preserves source timestamps.
+Negative evidence is scoped to the caller and task projection and does
+not grant ownership to another observer.

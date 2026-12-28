@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { once } from "node:events";
+import { fork, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -20,7 +22,7 @@ const [
   { hash },
   { queueScope, readConfig, root },
   { drainQueue },
-  { identifier },
+  { identifier, executor },
   { Store },
 ] = await Promise.all([
   import(pathToFileURL(join(srcDir, "activity.ts")).href),
@@ -73,6 +75,22 @@ function correlation(r) {
       r.worker?.dispatchId,
     ),
   };
+}
+
+// Only a matched worker's effective launch identifies its executor.
+// Missing evidence leaves earlier observations intact.
+function workerExecutor(r, dispatchId) {
+  const worker = r.worker;
+  if (!identifier(dispatchId) || worker?.dispatchId !== dispatchId) return;
+  const { runId, taskId } = correlation(r);
+  if (!runId || !taskId) return;
+  if (
+    (worker.runId != null && worker.runId !== runId) ||
+    (worker.taskId != null && worker.taskId !== taskId)
+  )
+    return "unknown";
+  const agent = worker.startOptions?.launch?.effective?.agent;
+  return agent == null ? undefined : executor(agent);
 }
 
 function parseTimestamp(raw, label) {
@@ -167,6 +185,7 @@ function classifyShowRecord(r) {
   if (!d || typeof d.status !== "string") return undefined;
 
   const stopReason = consistentId(
+    d.terminationReason,
     d.stopReason,
     d.stop_reason,
     r?.stopReason,
@@ -174,6 +193,14 @@ function classifyShowRecord(r) {
     r?.worker?.stopReason,
   );
   if (stopReason === "lost" || conciseState === "lost") return;
+  if (
+    stopReason &&
+    !["stopped", "abandoned", "exited", "cancelled", "canceled"].includes(
+      stopReason,
+    )
+  )
+    return;
+  if (stopReason && ["succeeded", "completed"].includes(conciseState)) return;
   const taskResultRaw = r?.task?.result ?? d.result;
   const taskResult =
     typeof taskResultRaw === "string"
@@ -288,7 +315,16 @@ function openStore() {
 
 async function flushStore(store) {
   try {
-    const stats = await drainQueue(store, readConfig, { limit: 64 });
+    const stats = await drainQueue(
+      store,
+      () => {
+        const current = readConfig();
+        return current && store.matchesScope(queueScope(current))
+          ? current
+          : undefined;
+      },
+      { limit: 64 },
+    );
     if (stats.retried > 0 || stats.dropped > 0) {
       console.error(
         `[orca-otel] WARN telemetry queued for retry (retried=${stats.retried} dropped=${stats.dropped})`,
@@ -315,17 +351,33 @@ function runOrca(args, { lookup = false, capture = true } = {}) {
         capture ? "pipe" : "inherit",
         lookup ? "ignore" : "inherit",
       ],
-      ...(lookup ? { timeout: 3000 } : {}),
+      detached: lookup && process.platform !== "win32",
     });
+    let bytes = 0,
+      expired = false;
+    const abort = () => {
+      expired = true;
+      child.stdout?.destroy();
+      try {
+        if (process.platform !== "win32" && child.pid)
+          process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        /* Already exited. */
+      }
+    };
+    const timer = lookup ? setTimeout(abort, 10000) : undefined;
     const chunks = [];
     child.stdout?.on("data", (chunk) => {
       if (!lookup) process.stdout.write(chunk);
+      if (lookup && (bytes += chunk.length) > 4 * 1024 * 1024) return abort();
       chunks.push(chunk);
     });
     child.on("error", rejectRun);
     child.on("close", (code, signal) => {
+      clearTimeout(timer);
       resolveRun({
-        code: code ?? (signal ? 1 : 0),
+        code: expired ? 1 : (code ?? (signal ? 1 : 0)),
         stdout: Buffer.concat(chunks).toString("utf8"),
       });
     });
@@ -546,6 +598,7 @@ async function handleWorkerStart(args) {
       if (!runId || !taskId || !dispatchId) return;
       const bound = store.bindDispatch({
         ...reservation,
+        executor: workerExecutor(r, dispatchId),
         runHash: hashRun(runId),
         taskHash: hashTask(taskId),
         dispatchHash: hashDispatch(dispatchId),
@@ -667,6 +720,7 @@ async function handleCheck(args) {
           // Only the read-only lookup may be retried. A check consumes its delivery.
           let shown;
           for (let attempt = 0; attempt < 2; attempt++) {
+            if (attempt) await delay(250);
             shown = await fetchShowRecord(item.dispatchId, scopeFlags).catch(
               () => undefined,
             );
@@ -692,6 +746,7 @@ async function handleCheck(args) {
             runHash: hashRun(shown.runId),
             taskHash: hashTask(shown.taskId),
             ...shown.classified,
+            executor: shown.executor,
             settledAt: shown.completedAt,
           });
           if (res.ok && !res.idempotent) anyNew = true;
@@ -738,6 +793,23 @@ async function fetchShowRecord(dispatchId, scopeFlags) {
     taskId,
     dispatchId,
     hasFull: !!d,
+    executor: workerExecutor(r, dispatchId),
+    status: d.status,
+    dispatchedAt: parseInstant(d.dispatchedAt),
+    foreign:
+      !!r.server ||
+      !!r.coordinatedFrom ||
+      d.hostScope?.kind === "ssh" ||
+      r.worker?.state === "unsupervised",
+    local:
+      !r.server &&
+      !r.coordinatedFrom &&
+      d.hostScope?.kind === "local" &&
+      d.hostScope.hostId === "local" &&
+      d.creatorDispatchId == null &&
+      r.worker?.dispatchId === dispatchId &&
+      identifier(r.worker.state) &&
+      r.worker.state !== "unsupervised",
     completedAt: parseInstant(d?.completedAt ?? d?.completed_at),
     classified: classifyShowRecord(r),
   };
@@ -787,6 +859,7 @@ async function handleTerminate(command, args) {
         return;
       }
       let { runId, taskId } = ids;
+      let agent = workerExecutor(r, dispatchId);
       let completedAt = parseInstant(
         r.completedAt ?? r.dispatch?.completedAt ?? r.dispatch?.completed_at,
       );
@@ -809,6 +882,9 @@ async function handleTerminate(command, args) {
           runId ??= shown.runId;
           taskId ??= shown.taskId;
           completedAt ??= shown.completedAt;
+          if (shown.executor != null)
+            agent =
+              agent && agent !== shown.executor ? "unknown" : shown.executor;
         }
       }
       if (!runId || !taskId) {
@@ -825,6 +901,7 @@ async function handleTerminate(command, args) {
         runHash: hashRun(runId),
         taskHash: hashTask(taskId),
         dispatchHash: hashDispatch(dispatchId),
+        executor: agent,
         outcome: "cancellation",
         settlementSource:
           command === "worker-stop" ? "worker_stop" : "worker_abandon",
@@ -883,6 +960,7 @@ function parseReceiptInput(rawText) {
     return [
       {
         ...correlation(rootObj),
+        executor: workerExecutor(rootObj, d.id),
         ...classified,
         at,
       },
@@ -1003,7 +1081,11 @@ async function handleWorkerSettle(args) {
         scopeFlags.push("--environment", values.environment);
       if (values["pairing-code"])
         scopeFlags.push("--pairing-code", values["pairing-code"]);
-      const shown = await fetchShowRecord(dispatchId, scopeFlags);
+      let shown = await fetchShowRecord(dispatchId, scopeFlags);
+      if (!shown) {
+        await delay(250);
+        shown = await fetchShowRecord(dispatchId, scopeFlags);
+      }
       if (!shown || !shown.hasFull || !shown.classified || !shown.completedAt) {
         console.error(
           "Authoritative worker-show terminal state or completedAt unavailable",
@@ -1032,6 +1114,7 @@ async function handleWorkerSettle(args) {
           taskId: consistentId(taskId, shown.taskId),
           dispatchId,
           ...shown.classified,
+          executor: shown.executor,
           at: shown.completedAt,
         },
       ];
@@ -1072,6 +1155,7 @@ async function handleWorkerSettle(args) {
         outcome: item.outcome,
         settlementSource: item.settlementSource,
         errorKind: item.errorKind,
+        executor: item.executor,
         settledAt: item.at,
       });
       if (!res.ok) {
@@ -1222,10 +1306,352 @@ async function handleStatus(args) {
   }
 }
 
+const localFlags = ["--environment", "local"];
+const validKey = (id) =>
+  typeof id === "string" && /^[\w.-]{1,200}$/.test(id) && !id.startsWith("-");
+
+async function localRead(...args) {
+  const response = await runOrca([...args, ...localFlags, "--full", "--json"], {
+    lookup: true,
+  });
+  if (response.code !== 0) return;
+  const data = tryJson(response.stdout);
+  if (data?.ok === true) return data.result;
+}
+
+function createdHere(d) {
+  if (!d || d.creator_dispatch_id != null || d.depth !== 1) return false;
+  if (session) return d.creator_orca_session_id === session;
+  if (terminal?.startsWith("orca_session_id:"))
+    return (
+      d.creator_orca_session_id === terminal.slice("orca_session_id:".length)
+    );
+  return terminal && d.creator_handle === terminal;
+}
+
+// Recover the raw lookup keys only inside an authenticated coordinator call.
+// Neither the plugin worker nor a process guessing the caller from cwd may scan.
+async function observeTask(store, runId, task, startedAt, boundOnly) {
+  const taskId = task.id;
+  const d = (await localRead("dispatch-show", "--task", taskId))?.dispatch;
+  if (
+    !validKey(d?.id) ||
+    d.task_id !== taskId ||
+    d.run_id !== runId ||
+    (task.dispatch_id != null && task.dispatch_id !== d.id)
+  )
+    return false;
+  if (!createdHere(d)) {
+    const creator =
+      session || terminal?.startsWith("orca_session_id:")
+        ? d.creator_orca_session_id
+        : d.creator_handle;
+    if (
+      identifier(d.creator_dispatch_id) ||
+      d.depth > 1 ||
+      (d.depth === 1 && identifier(creator))
+    )
+      return "foreign";
+    return false;
+  }
+  if (boundOnly && !store.hasBoundDispatch(hashDispatch(d.id)).ok) return false;
+  const dispatchedAt = parseInstant(d.dispatched_at);
+  if (!dispatchedAt || dispatchedAt < startedAt) return false;
+  const shown = await fetchShowRecord(d.id, localFlags);
+  if (
+    !shown ||
+    shown.runId !== runId ||
+    shown.taskId !== taskId ||
+    shown.dispatchedAt !== dispatchedAt ||
+    shown.status !== d.status
+  )
+    return false;
+  if (shown.foreign) return "foreign";
+  if (!shown.local) return false;
+  const runHash = hashRun(runId),
+    taskHash = hashTask(taskId),
+    dispatchHash = hashDispatch(d.id);
+  const caller = callerHash();
+  const binding = store.bindTask({
+    opHash: hash("orca.native.task.v1", runHash, taskHash),
+    executor: shown.executor,
+    callerHash: caller,
+    runHash,
+    taskHash,
+    dispatchHash,
+    startedAt,
+    dispatchedAt,
+  });
+  if (!binding) return false;
+  const { opHash, native } = binding;
+  const { classified, completedAt } = shown;
+  if (
+    !classified ||
+    !completedAt ||
+    completedAt <= dispatchedAt ||
+    completedAt > Date.now() ||
+    parseInstant(d.completed_at) !== completedAt
+  )
+    return false;
+  if (native) {
+    const end = parseInstant(task.completed_at);
+    if (
+      !end ||
+      end <= startedAt ||
+      end > Date.now() ||
+      task.status !==
+        (classified.outcome === "success" ? "completed" : "failed")
+    )
+      return false;
+    const closed = store.endOperation({
+      opHash,
+      callerHash: caller,
+      outcome: classified.outcome,
+      endedAt: end,
+      allowPending: true,
+      task: { runHash, taskHash },
+    });
+    if (!closed.ok) return false;
+  }
+  return store.settleDispatch({
+    opHash,
+    runHash,
+    taskHash,
+    dispatchHash,
+    ...classified,
+    settledAt: completedAt,
+  }).ok;
+}
+
+// Orca's SQLite-style UTC timestamps may only identify a whole second.
+// Keep the overlapping second, without relaxing precise millisecond receipts.
+function beforeActivation(raw, enabledAt) {
+  const end = parseInstant(raw);
+  if (!end) return false;
+  const wholeSecond = typeof raw === "string" && !raw.includes(".");
+  return end + (wholeSecond ? 999 : 0) < enabledAt;
+}
+
+async function observePass(store, enabledAt) {
+  const run = (await localRead("run-current"))?.run;
+  if (!validKey(run?.id) || run.legacy) return { bound: false, verified: 0 };
+  const list = await localRead("task-list", "--run", run.id, "--brief");
+  if (
+    list?.runId !== run.id ||
+    list.legacyReadOnly ||
+    !Array.isArray(list.tasks)
+  )
+    return { bound: true, verified: 0 };
+  const caller = callerHash(),
+    runHash = hashRun(run.id),
+    now = Date.now();
+  const candidates = [];
+  for (const task of list.tasks) {
+    const start = parseInstant(task?.created_at);
+    if (
+      !validKey(task?.id) ||
+      task.run_id !== run.id ||
+      !["dispatched", "completed", "failed"].includes(task.status) ||
+      !start ||
+      start > now ||
+      (task.status !== "dispatched" &&
+        (parseInstant(task.completed_at) ?? start) < now - 7 * 86400000)
+    )
+      continue;
+    const key = hash("orca.observation.v1", run.id, task.id);
+    const rejection = hash(
+      "orca.rejected.v1",
+      caller,
+      key,
+      task.status,
+      task.dispatch_id,
+      task.completed_at,
+    );
+    const touched = store.observationPriority(key, rejection, now);
+    if (touched == null) continue;
+    const boundOnly =
+      task.status !== "dispatched" &&
+      beforeActivation(task.completed_at, enabledAt);
+    if (boundOnly && !store.pendingTask(caller, runHash, hashTask(task.id)))
+      continue;
+    candidates.push({ task, start, key, rejection, touched, boundOnly });
+  }
+  // Alternate newest and least recently checked. This also works across
+  // restarts and when Orca changes the order or appends tasks between passes.
+  const newest = [...candidates].sort((a, b) => b.start - a.start);
+  const oldest = candidates.sort(
+    (a, b) => a.touched - b.touched || a.start - b.start,
+  );
+  const queue = new Set();
+  for (let i = 0; i < newest.length; i++) {
+    queue.add(newest[i]);
+    queue.add(oldest[i]);
+  }
+  let verified = 0,
+    budget = 12;
+  const next = queue.values();
+  async function consume() {
+    while (budget > 0) {
+      const item = next.next().value;
+      if (!item) return;
+      const finish = store.claimObservation(item.key);
+      if (!finish) continue;
+      budget--;
+      let result = false;
+      try {
+        result = await observeTask(
+          store,
+          run.id,
+          item.task,
+          item.start,
+          item.boundOnly,
+        );
+        if (result === true) verified++;
+      } catch {
+        // Inconsistent or unavailable projections need another read.
+      } finally {
+        finish(
+          result === true,
+          result === "foreign" ? item.rejection : undefined,
+        );
+      }
+    }
+  }
+  await Promise.all([consume(), consume()]);
+  return { bound: true, verified };
+}
+
+function sameTarget(scope) {
+  const config = readConfig();
+  return config && queueScope(config) === scope;
+}
+
+async function ensureObserver(store, scope) {
+  const caller = callerHash();
+  if (store.observerState(caller) === "inactive") {
+    // Only the winner of the database lease can enter the read loop.
+    const child = fork(fileURLToPath(import.meta.url), ["supervise"], {
+      detached: true,
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      windowsHide: true,
+    });
+    child.on("error", () => {});
+    child.send(scope, () => {
+      if (child.connected) child.disconnect();
+    });
+    child.unref();
+  }
+  const deadline = Date.now() + 5000;
+  do {
+    if (!sameTarget(scope)) break;
+    if (store.observerState(caller) === "ready") {
+      console.log(JSON.stringify({ ready: true }));
+      return;
+    }
+    await delay(50);
+  } while (Date.now() < deadline);
+  throw Error("Observer startup not confirmed");
+}
+
+// The supervisor only follows its own child. No session credentials, caller
+// handles or Run IDs are stored for a system service to replay.
+async function supervise() {
+  if (!process.channel) throw Error("Internal command");
+  const [scope] = await once(process, "message");
+  let wait = 500;
+  while (sameTarget(scope)) {
+    const started = Date.now();
+    const child = fork(fileURLToPath(import.meta.url), ["monitor"], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      windowsHide: true,
+    });
+    child.send(scope);
+    const [code] = await once(child, "exit");
+    if (code === 0) return;
+    await delay(wait);
+    wait = Date.now() - started > 60000 ? 500 : Math.min(wait * 2, 30000);
+  }
+}
+
+async function handleObserve(args, expected) {
+  const { values } = parseArgs({
+    args,
+    options: {
+      once: { type: "boolean" },
+      background: { type: "boolean" },
+      stop: { type: "boolean" },
+    },
+  });
+  if (Object.values(values).filter(Boolean).length > 1)
+    throw Error("Choose one observation mode");
+  if (!session && !terminal)
+    throw Error("An injected local coordinator identity is required");
+  if (
+    process.env.ORCA_PAIRING_CODE ||
+    process.env.ORCA_REMOTE_PAIRING ||
+    (process.env.ORCA_ENVIRONMENT && process.env.ORCA_ENVIRONMENT !== "local")
+  )
+    throw Error("Observation requires a local coordinator");
+  const opened = openStore();
+  if (!opened) return;
+  const { store, config } = opened;
+  const scope = queueScope(config);
+  let lease, heartbeat;
+  try {
+    const caller = callerHash();
+    if (expected && expected !== scope) return;
+    if (values.stop) return store.stopObserver(caller);
+    const enabledAt = store.activateObserver(caller);
+    if (values.background) return await ensureObserver(store, scope);
+    if (!values.once) {
+      lease = store.acquireObserver(caller);
+      if (!lease) return;
+      // Renew independently of potentially slow CLI and network reads.
+      function renew() {
+        try {
+          if (sameTarget(scope)) {
+            if (lease.renew()) return;
+            // An expired lease can recover automatically. A stopped or
+            // replaced observer must retire without reclaiming ownership.
+            if (lease.release().changes) process.exit(1);
+            process.exit(0);
+          }
+        } catch {
+          process.exit(1);
+        }
+        lease.release();
+        process.exit(0);
+      }
+      renew();
+      heartbeat = setInterval(renew, 3000);
+    }
+    let misses = 0;
+    while (sameTarget(scope)) {
+      const stats = await observePass(store, enabledAt).catch(() => ({
+        bound: false,
+        verified: 0,
+      }));
+      await flushStore(store);
+      if (values.once) {
+        console.log(JSON.stringify(stats));
+        return;
+      }
+      misses = stats.bound ? 0 : Math.min(4, misses + 1);
+      await delay(Math.min(30000, 5000 * 2 ** misses));
+    }
+  } finally {
+    clearInterval(heartbeat);
+    lease?.release();
+    store.db.close();
+  }
+}
+
 function help() {
   console.log(`Usage: orca-otel <command> [options]
 
 Coordinator telemetry commands:
+  ensure         Start or reuse this local coordinator's background observer
+  observe        Follow the local coordinator's bound Run [--background | --once | --stop]
   op-start       Start an explicit coordinator operation root [--at <ms>] [--json]
   Wrapped commands preserve native output. Pass --json for telemetry.
   worker-start   Run 'orca orchestration worker-start' and bind its receipt [--op <id>]
@@ -1245,6 +1671,26 @@ try {
     case "-h":
     case "--help":
       help();
+      break;
+    case "monitor": {
+      if (!process.channel) throw Error("Internal command");
+      const [expected] = await once(process, "message");
+      process.on("disconnect", () => process.exit(0));
+      try {
+        await handleObserve([], expected);
+      } finally {
+        if (process.connected) process.disconnect();
+      }
+      break;
+    }
+    case "supervise":
+      await supervise();
+      break;
+    case "ensure":
+      await handleObserve(["--background", ...rest]);
+      break;
+    case "observe":
+      await handleObserve(rest);
       break;
     case "op-start":
       await handleOpStart(rest);
