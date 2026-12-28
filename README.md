@@ -531,6 +531,22 @@ orca orchestration worker-start --spec "Report a synthetic success" --worktree c
 ```
 
 After Orca accepts completion, allow time for the next pass and CLI reads.
+For a verified Codex launch, inspect the OTLP child name
+`invoke_agent Worker (codex)` and filter on `orca.scope=worker_dispatch`
+and `orca.executor=codex`. The root stays `invoke_agent`. Both spans retain
+`gen_ai.operation.name=invoke_agent` and the same Orca Resource, including
+`agent_runtime=orca`. The display name is a plugin extension. A viewer
+may display an operation label instead of the raw OTLP span name.
+
+Only `result.worker.startOptions.launch.effective.agent` on a matched
+worker receipt supplies executor evidence. The allowlist is `codex` and
+`antigravity`. Requests, defaults, provider models and pane observations
+cannot fill this field. Conflicting or unsupported evidence, old queued
+jobs and dispatches without evidence use `invoke_agent Worker (unknown)`
+and `orca.executor=unknown`. The first settlement freezes the value across
+retries. Metrics retain their existing dimensions. Restart an older observer
+with `observe --stop` followed by `ensure` when upgrading the coordinator.
+
 Look for one `coordinator_operation` root with
 `orca.timing.basis=task_creation_to_completion` and one
 `worker_dispatch` child per verified single-dispatch task. Compare the
@@ -618,7 +634,7 @@ Delivery diagnostics use an allowlisted source (`pane_activity`,
 ### Semantics and privacy
 
 - **Coordinator root (`orca.scope=coordinator_operation`)**: independent `invoke_agent` root span and `gen_ai.workflow.duration` DELTA histogram in seconds, carrying `orca.operation.id`, `orca.outcome`, `status`, and `final_status`.
-- **Child dispatch (`orca.scope=worker_dispatch`)**: child `invoke_agent` span parented to its `coordinator_operation` (`traceId` shared, `parentSpanId` set) and `gen_ai.workflow.duration` DELTA histogram with `orca.scope=worker_dispatch`. Carries `orca.timing.basis=dispatch_to_settlement` and `orca.settlement.source` (`worker_done`, `worker_stop`, `worker_abandon`, `escalation`, or `termination`), plus hashed `orca.operation.id`, `orca.run.id`, `orca.task.id`, and `orca.dispatch.id`.
+- **Child dispatch (`orca.scope=worker_dispatch`)**: child `invoke_agent Worker (<executor>)` span parented to its `coordinator_operation` (`traceId` shared, `parentSpanId` set) and `gen_ai.workflow.duration` DELTA histogram with `orca.scope=worker_dispatch`. Carries `orca.timing.basis=dispatch_to_settlement` and `orca.settlement.source` (`worker_done`, `worker_stop`, `worker_abandon`, `escalation`, or `termination`), plus hashed `orca.operation.id`, `orca.run.id`, `orca.task.id`, and `orca.dispatch.id`.
 - **Timing boundary**: represents coordinator dispatch-to-settlement wall time, not internal agent/model execution time. Errors use bounded `error.type=orca.<reason>` values.
 - **No content, global scans, or plaintext identifiers**: task specs, reply bodies, commands, environment variables, credentials, and raw `runId`, `taskId`, `dispatchId`, or session identifiers are never persisted to SQLite, logged, or exported. The entrypoint never scans `worker-list`, `task-list`, or inboxes globally; `--from-show` queries only the explicitly bound dispatch. All coordinator correlation IDs are SHA-256 hashed at the boundary and scoped by `queueId`, endpoint, and headers.
 

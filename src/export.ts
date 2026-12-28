@@ -60,7 +60,12 @@ export function encodeTrace(
       ...(span.parentSpanId
         ? [field(4, Buffer.from(span.parentSpanId, "hex"))]
         : []),
-      field(5, "invoke_agent"),
+      field(
+        5,
+        span.fields["orca.scope"] === "worker_dispatch"
+          ? `invoke_agent Worker (${executor(span.fields["orca.executor"])})`
+          : "invoke_agent",
+      ),
       scalar(6, 1),
       fixed(7, span.start),
       fixed(8, span.end),
@@ -194,6 +199,7 @@ export function encode(
       "orca.run.id": meta.runHash,
       "orca.task.id": meta.taskHash,
       "orca.dispatch.id": meta.dispatchHash,
+      "orca.executor": executor(activity.executor),
       "orca.timing.basis": "dispatch_to_settlement",
       "orca.settlement.source": meta.settlementSource,
       "orca.outcome": outcome,

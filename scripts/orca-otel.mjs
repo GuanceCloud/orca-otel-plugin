@@ -22,7 +22,7 @@ const [
   { hash },
   { queueScope, readConfig, root },
   { drainQueue },
-  { identifier },
+  { identifier, executor },
   { Store },
 ] = await Promise.all([
   import(pathToFileURL(join(srcDir, "activity.ts")).href),
@@ -75,6 +75,22 @@ function correlation(r) {
       r.worker?.dispatchId,
     ),
   };
+}
+
+// Only a matched worker's effective launch identifies its executor.
+// Missing evidence leaves earlier observations intact.
+function workerExecutor(r, dispatchId) {
+  const worker = r.worker;
+  if (!identifier(dispatchId) || worker?.dispatchId !== dispatchId) return;
+  const { runId, taskId } = correlation(r);
+  if (!runId || !taskId) return;
+  if (
+    (worker.runId != null && worker.runId !== runId) ||
+    (worker.taskId != null && worker.taskId !== taskId)
+  )
+    return "unknown";
+  const agent = worker.startOptions?.launch?.effective?.agent;
+  return agent == null ? undefined : executor(agent);
 }
 
 function parseTimestamp(raw, label) {
@@ -582,6 +598,7 @@ async function handleWorkerStart(args) {
       if (!runId || !taskId || !dispatchId) return;
       const bound = store.bindDispatch({
         ...reservation,
+        executor: workerExecutor(r, dispatchId),
         runHash: hashRun(runId),
         taskHash: hashTask(taskId),
         dispatchHash: hashDispatch(dispatchId),
@@ -729,6 +746,7 @@ async function handleCheck(args) {
             runHash: hashRun(shown.runId),
             taskHash: hashTask(shown.taskId),
             ...shown.classified,
+            executor: shown.executor,
             settledAt: shown.completedAt,
           });
           if (res.ok && !res.idempotent) anyNew = true;
@@ -775,6 +793,7 @@ async function fetchShowRecord(dispatchId, scopeFlags) {
     taskId,
     dispatchId,
     hasFull: !!d,
+    executor: workerExecutor(r, dispatchId),
     status: d.status,
     dispatchedAt: parseInstant(d.dispatchedAt),
     foreign:
@@ -840,6 +859,7 @@ async function handleTerminate(command, args) {
         return;
       }
       let { runId, taskId } = ids;
+      let agent = workerExecutor(r, dispatchId);
       let completedAt = parseInstant(
         r.completedAt ?? r.dispatch?.completedAt ?? r.dispatch?.completed_at,
       );
@@ -862,6 +882,9 @@ async function handleTerminate(command, args) {
           runId ??= shown.runId;
           taskId ??= shown.taskId;
           completedAt ??= shown.completedAt;
+          if (shown.executor != null)
+            agent =
+              agent && agent !== shown.executor ? "unknown" : shown.executor;
         }
       }
       if (!runId || !taskId) {
@@ -878,6 +901,7 @@ async function handleTerminate(command, args) {
         runHash: hashRun(runId),
         taskHash: hashTask(taskId),
         dispatchHash: hashDispatch(dispatchId),
+        executor: agent,
         outcome: "cancellation",
         settlementSource:
           command === "worker-stop" ? "worker_stop" : "worker_abandon",
@@ -936,6 +960,7 @@ function parseReceiptInput(rawText) {
     return [
       {
         ...correlation(rootObj),
+        executor: workerExecutor(rootObj, d.id),
         ...classified,
         at,
       },
@@ -1089,6 +1114,7 @@ async function handleWorkerSettle(args) {
           taskId: consistentId(taskId, shown.taskId),
           dispatchId,
           ...shown.classified,
+          executor: shown.executor,
           at: shown.completedAt,
         },
       ];
@@ -1129,6 +1155,7 @@ async function handleWorkerSettle(args) {
         outcome: item.outcome,
         settlementSource: item.settlementSource,
         errorKind: item.errorKind,
+        executor: item.executor,
         settledAt: item.at,
       });
       if (!res.ok) {
@@ -1347,6 +1374,7 @@ async function observeTask(store, runId, task, startedAt, boundOnly) {
   const caller = callerHash();
   const binding = store.bindTask({
     opHash: hash("orca.native.task.v1", runHash, taskHash),
+    executor: shown.executor,
     callerHash: caller,
     runHash,
     taskHash,

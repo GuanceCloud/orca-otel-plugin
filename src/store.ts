@@ -87,6 +87,14 @@ export class Store {
   `);
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (
+        !this.db
+          .prepare(
+            "SELECT 1 FROM pragma_table_info('coord_dispatches') WHERE name='executor'",
+          )
+          .get()
+      )
+        this.db.exec("ALTER TABLE coord_dispatches ADD COLUMN executor TEXT");
       for (const table of ["panes", "jobs"]) {
         const columns = this.db
           .prepare("SELECT name FROM pragma_table_info(?)")
@@ -524,9 +532,24 @@ export class Store {
     };
   }
 
+  // Fold verified evidence inside the binding or settlement transaction.
+  // A conflict stays unknown. Never relabel a settled dispatch on replay.
+  private observeExecutor(dispatchHash: string, agent?: string) {
+    if (agent == null) return;
+    const value = executor(agent);
+    this.db
+      .prepare(
+        `UPDATE coord_dispatches SET executor=CASE
+      WHEN executor IS NULL OR executor=? THEN ? ELSE 'unknown' END
+      WHERE dispatch_key=? AND status='pending'`,
+      )
+      .run(value, value, this.prefix + dispatchHash);
+  }
+
   // A native task is the real parent. Do not change the caller's implicit
   // operation selection or take ownership from an explicit launch receipt.
   bindTask(input: {
+    executor?: string;
     opHash: string;
     callerHash: string;
     runHash: string;
@@ -565,7 +588,6 @@ export class Store {
             "SELECT caller_hash,started_at FROM coord_ops WHERE op_key=?",
           )
           .get(this.prefix + row.op_hash);
-        db.exec("COMMIT");
         if (
           existing.length !== 1 ||
           row.dispatch_key !== this.prefix + dispatchHash ||
@@ -574,8 +596,12 @@ export class Store {
           op?.caller_hash !== callerHash ||
           (row.op_hash === opHash &&
             (row.dispatched_at !== dispatchedAt || op.started_at !== startedAt))
-        )
+        ) {
+          db.exec("ROLLBACK");
           return;
+        }
+        this.observeExecutor(dispatchHash, input.executor);
+        db.exec("COMMIT");
         return { opHash: String(row.op_hash), native: row.op_hash === opHash };
       }
       // A wrapper may be waiting for the very receipt we just observed.
@@ -621,6 +647,7 @@ export class Store {
         dispatchedAt,
         now,
       );
+      this.observeExecutor(dispatchHash, input.executor);
       db.exec("COMMIT");
       return { opHash, native: true };
     } catch (error) {
@@ -649,6 +676,7 @@ export class Store {
   }
 
   bindDispatch(input: {
+    executor?: string;
     opHash: string;
     token: string;
     runHash: string;
@@ -716,6 +744,7 @@ export class Store {
         "pending",
         now,
       );
+      this.observeExecutor(dispatchHash, input.executor);
       db.prepare("UPDATE coord_ops SET touched=? WHERE op_key=?").run(
         now,
         this.prefix + opHash,
@@ -729,6 +758,7 @@ export class Store {
   }
 
   settleDispatch(input: {
+    executor?: string;
     opHash?: string;
     runHash: string;
     taskHash: string;
@@ -820,19 +850,22 @@ export class Store {
         db.exec("ROLLBACK");
         return { ok: false as const, reason: "unknown_operation" as const };
       }
+      this.observeExecutor(dispatchHash, input.executor);
       // Closing freezes membership, not the lifetime of existing dispatches.
-      db.prepare(
-        `UPDATE coord_dispatches
+      const settled = db
+        .prepare(
+          `UPDATE coord_dispatches
          SET status='settled', outcome=?, settlement_source=?, error_kind=?, settled_at=?, touched=?
-         WHERE dispatch_key=?`,
-      ).run(
-        outcome,
-        settlementSource,
-        errorKind ?? null,
-        settledAt,
-        now,
-        this.prefix + dispatchHash,
-      );
+         WHERE dispatch_key=? RETURNING executor`,
+        )
+        .get(
+          outcome,
+          settlementSource,
+          errorKind ?? null,
+          settledAt,
+          now,
+          this.prefix + dispatchHash,
+        );
       db.prepare(
         `UPDATE coord_ops
          SET max_child_end=MAX(COALESCE(max_child_end, 0), ?), touched=?
@@ -848,7 +881,7 @@ export class Store {
         ...(errorKind ? { errorKind } : {}),
       };
       const insert = db.prepare(
-        "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,meta) VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,meta,executor) VALUES(?,?,?,?,?,?,?,?,?)",
       );
       const metaJson = JSON.stringify(meta);
       for (const signal of ["traces", "metrics"] as const)
@@ -861,6 +894,7 @@ export class Store {
           now,
           0,
           metaJson,
+          executor(settled?.executor),
         );
       db.exec("COMMIT");
       return {
