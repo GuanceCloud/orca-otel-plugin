@@ -254,7 +254,7 @@ test("explicit coordinator root binds worker-start receipt, settles via check, a
   const rootAttrs = attrs(rootSpan.attributes);
 
   assert.equal(rootSpan.name, "invoke_agent");
-  assert.equal(childSpan.name, "invoke_agent Worker (unknown)");
+  assert.equal(childSpan.name, "worker (unknown)");
   assert.equal(childAttrs["orca.executor"], "unknown");
   assert.equal(rootSpan.parentSpanId?.length ?? 0, 0);
   assert.equal(
@@ -1459,7 +1459,7 @@ test("concurrent delivery replays only the failed trace after restart", async (t
   assert.deepEqual(s.received[0].body, s.received[2].body);
   assert.equal(
     decodeTrace(s.received[2].body)[0].scopeSpans[0].spans[0].name,
-    "invoke_agent Worker (antigravity)",
+    "worker (antigravity)",
   );
 });
 
@@ -1609,7 +1609,7 @@ test("ordinary native dispatch recovered from an owned Run, slow show, concurren
   const parent = spans.find((x) => !x.parentSpanId?.length),
     child = spans.find((x) => x.parentSpanId?.length);
   assert.equal(parent.name, "invoke_agent");
-  assert.equal(child.name, "invoke_agent Worker (codex)");
+  assert.equal(child.name, "worker (codex)");
   assert.equal(attrs(child.attributes)["orca.executor"], "codex");
   assert.equal(
     attrs(child.attributes)["gen_ai.operation.name"],
@@ -2007,7 +2007,7 @@ test("worker-show executor is bounded, independently verified and frozen on repl
     const traces = s.received.filter((r) => r.url === "/v1/traces");
     assert.equal(traces.length, index + 1);
     const span = decodeTrace(traces.at(-1).body)[0].scopeSpans[0].spans[0];
-    assert.equal(span.name, "invoke_agent Worker (" + expected + ")");
+    assert.equal(span.name, "worker (" + expected + ")");
     assert.equal(attrs(span.attributes)["orca.executor"], expected);
   }
   for (const b of [readFileSync(s.dbPath), ...s.received.map((r) => r.body)])
@@ -2029,6 +2029,6 @@ test("legacy pending dispatch and queued trace upgrade without executor evidence
   db.close();
   await s.runCli(["flush"]);
   const span = decodeTrace(s.received.at(-1).body)[0].scopeSpans[0].spans[0];
-  assert.equal(span.name, "invoke_agent Worker (unknown)");
+  assert.equal(span.name, "worker (unknown)");
   assert.equal(attrs(span.attributes)["orca.executor"], "unknown");
 });

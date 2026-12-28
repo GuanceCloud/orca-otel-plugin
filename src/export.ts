@@ -63,7 +63,7 @@ export function encodeTrace(
       field(
         5,
         span.fields["orca.scope"] === "worker_dispatch"
-          ? `invoke_agent Worker (${executor(span.fields["orca.executor"])})`
+          ? `worker (${executor(span.fields["orca.executor"])})`
           : "invoke_agent",
       ),
       scalar(6, 1),
