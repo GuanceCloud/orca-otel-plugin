@@ -105,6 +105,13 @@ export function parseMeta(
       !/^[a-f0-9]{64}$/.test(record.opHash)
     )
       throw Error("Invalid coordinator operation metadata");
+    if (record.taskHash != null || record.runHash != null)
+      for (const key of ["taskHash", "runHash"])
+        if (
+          typeof record[key] !== "string" ||
+          !/^[a-f0-9]{64}$/.test(record[key])
+        )
+          throw Error("Invalid task metadata");
     return record as JobMeta;
   }
   if (record.kind === "worker_dispatch") {
@@ -162,6 +169,13 @@ export function encode(
       "gen_ai.operation.name": "invoke_agent",
       "orca.scope": scopeTag,
       "orca.operation.id": meta.opHash,
+      ...(meta.taskHash && meta.runHash
+        ? {
+            "orca.task.id": meta.taskHash,
+            "orca.run.id": meta.runHash,
+            "orca.timing.basis": "task_creation_to_completion",
+          }
+        : {}),
       "orca.outcome": outcome,
       status,
       final_status,

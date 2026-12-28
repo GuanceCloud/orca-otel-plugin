@@ -9,10 +9,9 @@ Use Node.js 24 and the matching Orca IDE CLI on your local machine.
 
 ### Upgrading from v0.1.2
 
-Version 0.1.3 removes Run polling and text capture. It ignores legacy
+The 0.1.3 plugin worker removes legacy Run polling and text capture. It ignores legacy
 `workers` and `captureContent` settings. Pane activity is independent again.
-For linked Worker spans, [dispatch through the installed coordinator command](#coordinator-dispatch-telemetry)
-and use `--json` for automatic correlation.
+For linked Worker spans in this local build, [start the coordinator observer](#local-coordinator-integration-for-ordinary-dispatches).
 
 On activation the plugin clears queued legacy dispatch payloads,
 including on disabled configurations. Pending legacy dispatch jobs cannot
@@ -439,7 +438,82 @@ on Windows) without modifying your shell profile, Orca binaries, or host
 settings. It integrates directly into coordinator workflows without requiring
 manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by hand.
 
-### Workflow
+### Local coordinator integration for ordinary dispatches
+
+This local build keeps the 0.1.3 version and the existing approval model.
+Use the archive from this checkout's `dist`, verified against its own
+`SHA256SUMS`. The public 0.1.3 archive lacks the observer. With an existing
+isolated configuration, install from that directory using
+`bash install-release.sh ./orca-otel-plugin-v0.1.3.tar.gz --no-config`.
+Review the fingerprint and approve explicitly as described above.
+
+Start this command once from the **local coordinator's startup workflow**,
+with the caller identity and matching IDE launcher inherited from Orca.
+The installer leaves your coordinator instructions and shell unchanged.
+
+```bash
+otel="$HOME/.config/orca-otel-plugin/bin/orca-otel"
+"$otel" observe --background
+```
+
+A supervisor can instead run `"$otel" observe` in the foreground. Restart
+it with the coordinator. Background mode returns immediately, runs up to
+six hours and stops after 20 consecutive unbound or unavailable Run reads,
+on disablement or on a destination change. It can start before the first
+dispatch. Use one instance per coordinator. Both modes share these lifetime limits. No `workers` setting, Run ID,
+operation commands, JSON launch mode or manual settlement is needed.
+Installation alone cannot activate this path. The 1.4.299 plugin API has no
+dispatch subscription or coordinator identity. A pane event's session ID
+is a resume identifier.
+
+The observer uses local `run-current`, then only `task-list --run <bound-id>
+--brief --full --json`. It checks the latest `dispatch-show --task` against
+the injected creator session or terminal, Run, Task and top-level depth.
+It verifies a supervised local `worker-show --dispatch` and both dispatch
+timestamps. Full JSON responses can contain unrelated fields. Only
+metadata participates in observation. No inbox, global inventory,
+remote workers, nested dispatches or provider data are used. The latest
+dispatch for a task is the only one discoverable by this method. Removed
+records, missing local or creator evidence, tasks created over seven days
+ago, invalid durations and missing terminal timestamps cannot be recovered.
+A previous Run must still be bound to resume verification after restart.
+
+Each read has a ten-second deadline and a 4 MiB output limit. At most two
+lookups run concurrently and each pass checks up to twelve tasks. Passes
+wait at least five seconds. Pending verification uses a durable hash,
+a one-minute lease and exponential backoff capped at one minute. Only the
+original destination can resume it. Restarting the observer rediscovers
+lookup IDs through the same scope. Trace and metric delivery use the
+existing independent queues and retry limits. Native dispatch and message
+delivery never wait on this process.
+
+#### Controlled acceptance
+
+Use a disposable local coordinator with a loopback configuration and
+the matching Orca CLI. Start the observer above and use the normal
+coordinator entry point, for example with a synthetic task in a test workspace.
+
+```bash
+orca orchestration worker-start --spec "Report a synthetic success" --worktree current --agent codex
+"$otel" status --json
+```
+
+After Orca accepts completion, allow time for the next pass and CLI reads.
+Look for one `coordinator_operation` root with
+`orca.timing.basis=task_creation_to_completion` and one
+`worker_dispatch` child per verified single-dispatch task. Compare the
+root timestamps with Task `created_at` and `completed_at`, and the child
+with Dispatch `dispatchedAt` and `completedAt`. Check identical trace IDs,
+the root span ID as the child's parent, and two scope-specific duration
+points. Separate `pane_activity` traces remain independent. Do not sum
+these scopes as requests. `"$otel" observe --once` is a diagnostic pass
+that prints only `bound` and the newly verified count. Replaying a settled task
+must produce no new signals. `pendingVerification` counts candidates awaiting
+evidence, including those rejected for lack of ownership. A zero count alone
+does not demonstrate delivery.
+
+### Explicit operation workflow
+
 
 Use the installed command and keep the returned operation ID. In these examples
 `$caller` is the Orca session handle and `$op` is the `opId` from the first command.
@@ -454,7 +528,7 @@ otel="$HOME/.config/orca-otel-plugin/bin/orca-otel"
 "$otel" status --json
 ```
 
-**Native commands.** Use `--json` for automatic telemetry with `worker-start`,
+**Wrapped commands.** Use `--json` for automatic telemetry with `worker-start`,
 `check`, `worker-stop` and `worker-abandon`. Native text has no stable correlation
 contract. Text mode passes through without binding or settlement. The wrapper
 preserves stdout, stderr and the native exit code. Telemetry warnings go to
@@ -480,8 +554,8 @@ pending dispatch, a worker completion or escalation triggers a targeted
 `worker-show --dispatch <id> --full --json` on the same environment.
 Only a matching run, task and dispatch with a confirmed terminal state and
 valid `dispatch.completedAt` can settle. A lost worker alone is inconclusive.
-The wrapper retries a failed read once. If still pending, reconcile directly
-without consuming another delivery. Omit `--op` on check for a mixed batch.
+The wrapper retries a failed read once. The running observer can recover a
+pending receipt in the same local Run. Direct reconciliation remains available. Omit `--op` on check for a mixed batch.
 A supplied `--op` limits telemetry to one operation, while Orca still delivers
 its normal batch.
 
