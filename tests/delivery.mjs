@@ -39,6 +39,16 @@ async function setup(t, reply) {
   save();
   let emit;
   const host = {
+    ...publicApi(async () => ({
+      agents: [
+        {
+          terminalId: "synthetic",
+          state: "working",
+          stateStartedAt: 1,
+          agent: "codex",
+        },
+      ],
+    })),
     log: (m) => logs.push(m),
     events: {
       on(_, fn) {
@@ -69,10 +79,14 @@ async function setup(t, reply) {
         const at = state === "working" ? 1 : 2;
         emit({
           state,
+          workspaceId: "internal",
+          workspaceListId: "workspace",
+          terminalId: "synthetic",
           paneKey: "PRIVATE" + id,
           receivedAt: at,
           mainAgent: { state, stateStartedAt: at, outcome: "success" },
         });
+        if (state === "working") await delay(0);
       }
     for (let n = 0; n < 200; n++) {
       const jobs = rows();
@@ -301,10 +315,14 @@ test("live polling respects backoff and stops after the fourth failure", async (
     const at = state === "working" ? 1 : 2;
     emit({
       state,
+      workspaceId: "internal",
+      workspaceListId: "workspace",
+      terminalId: "synthetic",
       paneKey: "PRIVATE",
       receivedAt: at,
       mainAgent: { state, stateStartedAt: at, outcome: "success" },
     });
+    if (state === "working") await delay(0);
   }
   for (let n = 0; n < 180 && !logs.some((m) => m.includes("dropped")); n++)
     await delay(100);
@@ -392,7 +410,7 @@ test("concurrent identical failures retain individual sources across restart", a
   )
     await delay(10);
   await deactivate();
-  assert.deepEqual(requests, [2, 2]);
+  assert.deepEqual(requests, [1, 2]);
   db.exec("UPDATE jobs SET due=0");
   await cycle(0);
   assert.deepEqual(
@@ -402,7 +420,7 @@ test("concurrent identical failures retain individual sources across restart", a
       { workspaceId: "PRIVATE-workspace" },
     ]),
   );
-  assert.deepEqual(requests, [2, 4]);
+  assert.deepEqual(requests, [1, 4]);
   assert(
     logs.every((m) =>
       /^\[orca-otel-plugin\] (INFO|WARN|ERROR) agent=orca_lr /.test(m),
@@ -420,10 +438,13 @@ test("concurrent identical failures retain individual sources across restart", a
         "activity=" + prefix + " executor=" + (i ? "unknown" : "codex"),
       ),
     );
-    assert.equal(lines.length, 4);
-    assert.match(lines[0], /traces accepted/);
-    assert.match(lines[1], /metrics failed HTTP 503/);
-    assert.match(lines[3], /metrics recovered/);
+    assert.equal(lines.length, i ? 3 : 4);
+    assert.equal(
+      lines.filter((m) => m.includes("traces accepted")).length,
+      i ? 0 : 1,
+    );
+    assert.match(lines[0], /metrics failed HTTP 503/);
+    assert.match(lines.at(-1), /metrics recovered/);
   }
 });
 

@@ -76,7 +76,22 @@ echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace","versio
     assert(!tokens.some((token) => log.includes(token)));
   }
   let emit;
+  let started;
   const host = {
+    api: { major: 1, minor: 10 },
+    grantedCapabilities: ["agent:read"],
+    host: {
+      call: async () => ({
+        agents: [
+          {
+            terminalId: "synthetic",
+            state: "working",
+            stateStartedAt: started,
+            agent: "codex",
+          },
+        ],
+      }),
+    },
     events: {
       on(_, fn) {
         emit = fn;
@@ -90,12 +105,17 @@ echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace","versio
     if (id) {
       for (const state of ["working", "done"]) {
         const at = Date.now() - (state === "working" ? 100 : 0);
+        started = at;
         emit({
+          terminalId: "synthetic",
+          workspaceId: "internal",
+          workspaceListId: "workspace",
           paneKey: id,
           state,
           receivedAt: at,
           mainAgent: { state, stateStartedAt: at, outcome: "success" },
         });
+        await delay(0);
       }
     }
     for (let n = 0; n < 100 && requests.length < expected; n++) await delay(30);

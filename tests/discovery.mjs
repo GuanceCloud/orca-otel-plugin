@@ -15,8 +15,9 @@ import { drainQueue } from "../src/export.ts";
 const runId = "run_aaaaaaaaaaaa",
   taskId = "task_bbbbbbbbbbbb",
   dispatchId = "ctx_cccccccccccc";
-const identity = { runId, taskId, dispatchId };
-function fixture() {
+const defaultIdentity = { runId, taskId, dispatchId };
+function fixture(identity = defaultIdentity) {
+  const { runId, taskId, dispatchId } = identity;
   const now = Date.now() - 10;
   const worker = {
     ...identity,
@@ -380,4 +381,124 @@ test("restart recovers a missed completion from an older page and never follows 
   await collector(store, lookup).tick();
   assert(store.claim());
   store.db.close();
+});
+
+test("60 unassigned panes and 20 automatic Worker chains on loopback", async (t) => {
+  const store = open();
+  const spans = [],
+    points = [];
+  const expectedPaneTraces = 0;
+  const receiver = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    assert(body.length && !body.includes("PRIVATE"));
+    const { trace, metrics } = proto.opentelemetry.proto.collector;
+    if (req.url.endsWith("metrics")) {
+      const metric =
+        metrics.v1.ExportMetricsServiceRequest.decode(body).resourceMetrics[0]
+          .scopeMetrics[0].metrics[0];
+      assert.equal(metric.name, "gen_ai.workflow.duration");
+      points.push(...metric.histogram.dataPoints);
+    } else {
+      spans.push(
+        ...trace.v1.ExportTraceServiceRequest.decode(body).resourceSpans[0]
+          .scopeSpans[0].spans,
+      );
+    }
+    res.end();
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  t.after(() => {
+    receiver.close();
+    store.db.close();
+  });
+  for (let i = 0; i < 60; i++) {
+    const pane = hash("PRIVATE", i);
+    store.record({ pane, state: "working", at: 1 });
+    store.record({ pane, state: "done", at: 1501, outcome: "success" }, true);
+    store.identify(pane, 1, "unknown");
+  }
+  for (let i = 0; i < 20; i++) {
+    const id = i.toString(16).padStart(12, "0");
+    const f = fixture({
+      runId: "run_" + id,
+      taskId: "task_" + id,
+      dispatchId: "ctx_" + id,
+    });
+    if (i >= 12)
+      f.show.worker.startOptions.launch.effective.agent = "antigravity";
+    const reader = collector(store, f.lookup);
+    await reader.tick();
+    await reader.stop();
+  }
+  const stats = await drainQueue(
+    store,
+    () => ({
+      enabled: true,
+      endpoint: "http://127.0.0.1:" + receiver.address().port,
+    }),
+    { limit: 256 },
+  );
+  const attr = (item, key) =>
+    item.attributes.find((a) => a.key === key)?.value.stringValue;
+  const scope = (items, value) =>
+    items.filter((item) => attr(item, "orca.scope") === value);
+  const roots = scope(spans, "coordinator_operation"),
+    children = scope(spans, "worker_dispatch");
+  const panes = scope(spans, "pane_activity");
+  const traces = new Set(spans.map((s) => s.traceId.toString("hex")));
+  t.diagnostic(
+    JSON.stringify({
+      traces: traces.size,
+      panes: panes.length,
+      roots: roots.length,
+      children: children.length,
+      metrics: points.length,
+      ...stats,
+    }),
+  );
+  assert.equal(panes.length, expectedPaneTraces);
+  assert.equal(traces.size, 20 + expectedPaneTraces);
+  assert.equal(roots.length, 20);
+  assert.equal(children.length, 20);
+  assert.equal(spans.length, 40 + expectedPaneTraces);
+  assert.deepEqual(stats, {
+    attempted: 140 + expectedPaneTraces,
+    accepted: 140 + expectedPaneTraces,
+    retried: 0,
+    dropped: 0,
+  });
+  for (const [name, count, duration] of [
+    ["pane_activity", 60, 1.5],
+    ["coordinator_operation", 20, 5.95],
+    ["worker_dispatch", 20, 5],
+  ]) {
+    const group = scope(points, name);
+    assert.equal(group.length, count);
+    assert(group.every((p) => p.sum === duration && Number(p.count) === 1));
+  }
+  for (const [agent, n] of [
+    ["codex", 12],
+    ["antigravity", 8],
+  ])
+    assert.equal(
+      children.filter((s) => s.name === "worker (" + agent + ")").length,
+      n,
+    );
+  for (const root of roots) {
+    const matches = children.filter((s) => s.traceId.equals(root.traceId));
+    assert.equal(matches.length, 1);
+    assert.deepEqual(matches[0].parentSpanId, root.spanId);
+    for (const [s, ms] of [
+      [root, 5950],
+      [matches[0], 5000],
+    ])
+      assert.equal(
+        BigInt(s.endTimeUnixNano.toString()) -
+          BigInt(s.startTimeUnixNano.toString()),
+        BigInt(ms) * 1000000n,
+      );
+  }
 });
