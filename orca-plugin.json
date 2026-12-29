@@ -4,7 +4,7 @@
   "id": "guance-gtrace",
   "name": "Orca Telemetry",
   "description": "Exports pane activity and verified local Worker dispatches over OTLP using status events and local Orca CLI metadata. No text capture.",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "engines": {
     "orca": ">=1.4.299"
   },

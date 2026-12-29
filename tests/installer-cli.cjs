@@ -5,7 +5,7 @@ const [, operation, path, flag, value] = args;
 const { HOME, SCENARIO } = process.env;
 const pluginKey = "local.guance-gtrace";
 const contentHash = "a".repeat(64);
-const version = "0.1.5";
+const version = "0.1.6";
 const fingerprint = "ap1-" + "b".repeat(32);
 appendFileSync(HOME + "/calls", JSON.stringify(args) + "\n");
 
@@ -79,7 +79,7 @@ console.log(
       plugins: [
         {
           pluginKey,
-          version: SCENARIO === "old-version" ? "0.1.4" : version,
+          version: SCENARIO === "old-version" ? "0.1.5" : version,
           status: SCENARIO === "idle-version" ? "idle" : "running",
         },
       ],
