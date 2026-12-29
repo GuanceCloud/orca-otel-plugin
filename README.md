@@ -1,17 +1,13 @@
 # Orca Telemetry
 
-Orca Telemetry exports Orca Desktop pane activity over OTLP/HTTP. Look for
-`orca.task.observation=present` to find [activity with a visible task](#task-observations).
-Each confirmed activity produces one `invoke_agent` span and one duration measurement.
+Starting with this 0.1.5 build, installation with telemetry enabled automatically
+collects verified local Worker dispatches alongside independent pane activity.
+Use the matching local archive until this version is published. The published
+0.1.4 archive still needs a separate coordinator observer.
 
 Keep Orca Desktop 1.4.299 or later running with **Settings > Plugins** turned on.
-Use Node.js 24 and the matching Orca IDE CLI on your local machine.
-
-### Upgrading from v0.1.2
-
-The 0.1.3 plugin worker removes legacy Run polling and text capture. It ignores legacy
-`workers` and `captureContent` settings. Pane activity is independent again.
-For linked Worker spans in this local build, [start the coordinator observer](#local-coordinator-integration-for-ordinary-dispatches).
+Use Node.js 24 and the matching Orca IDE CLI. After approval, dispatch Workers
+normally. No Run selection, extra command or coordinator setup is required.
 
 On activation the plugin clears queued legacy dispatch payloads,
 including on disabled configurations. Pending legacy dispatch jobs cannot
@@ -27,23 +23,21 @@ In Bash, set `GTRACE_ENDPOINT` to your GTrace HTTPS base URL. Run
 `read -rsp 'GTrace token: ' GTRACE_TOKEN` and paste your token at the hidden
 prompt. Keep shell tracing off. Local processes may see command arguments.
 
-Run this in an empty directory if you trust the [release source](https://github.com/GuanceCloud/orca-otel-plugin/releases).
-You can also [verify the installer manually](#verify-a-release) first.
+Use the installer, archive and matching checksum from the same build.
 
 ```bash
-curl -fsSL https://github.com/GuanceCloud/orca-otel-plugin/releases/latest/download/install-release.sh -o install-release.sh &&
-  bash install-release.sh latest --type gtrace \
-    --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN"
+bash install-release.sh ./orca-otel-plugin.tar.gz --type gtrace \
+  --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN"
 ```
 
-The installer downloads the archive and checks its SHA-256 before extraction.
-Keep `install-release.sh` for upgrades and removal.
+Keep these files for upgrades and removal. For a published release, the
+installer also accepts a version or `latest` and verifies the downloaded archive.
 
 ### Native Windows Desktop
 
 Use Windows PowerShell 5.1 or PowerShell 7, Node.js 24 and the matching
 Windows Orca IDE CLI. Download `install-release.ps1`, `orca-otel-plugin.tar.gz`,
-its `.sha256` file and `SHA256SUMS` from the [v0.1.3 release](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.3).
+its `.sha256` file and `SHA256SUMS` from the same build.
 The v0.1.0 archive predates Windows CLI support.
 
 From that folder, verify the installer against a trusted copy of
@@ -100,6 +94,7 @@ The trusted worker runs with your OS account's privileges. It uses
 also registers `agent.launch.before` and `agent.prompt.before`. Orca passes
 sensitive command, environment and prompt data to these hooks. The handlers
 ignore those fields and continue without modifying or blocking requests.
+The worker also queries the bundled local CLI for Worker metadata across Runs.
 Only approve a source you trust.
 
 Enter `y` or `yes` to retry the same install once with that fingerprint.
@@ -129,7 +124,7 @@ orca-ide plugin list --json
 ```
 
 On macOS, use `orca plugin list --json`. Look for **Orca Telemetry** with
-status `idle` or `running`. To confirm delivery, check for both [signals](#signals)
+the installed version and status `running`. To confirm delivery, check for both [signals](#signals)
 at the receiver after a pane finishes work.
 
 ## Upgrade
@@ -137,7 +132,7 @@ at the receiver after a pane finishes work.
 From the directory containing the installer, update without changing any settings.
 
 ```bash
-bash install-release.sh latest --no-config
+bash install-release.sh ./orca-otel-plugin.tar.gz --no-config
 ```
 
 If Orca requests approval, [review the new request](#approve-the-worker).
@@ -145,15 +140,15 @@ Keep `--no-config` when approving an upgrade manually.
 
 ## Uninstall
 
-Keep Orca Desktop running. The installer downloads and verifies the package
+Keep Orca Desktop running. The installer verifies the package
 even for removal.
 
 ```bash
-bash install-release.sh --uninstall
+bash install-release.sh ./orca-otel-plugin.tar.gz --uninstall
 ```
 
 This keeps settings and queued data. To delete both, use
-`bash install-release.sh --uninstall --purge` instead.
+`bash install-release.sh ./orca-otel-plugin.tar.gz --uninstall --purge` instead.
 [Review retained data](#retained-data) before switching tenants.
 
 ## Release options
@@ -161,19 +156,19 @@ This keeps settings and queued data. To delete both, use
 ### Pin a version
 
 Replace `latest` in the installer arguments with a version. For example, to
-install v0.1.3 with existing settings, run `bash install-release.sh v0.1.3 --no-config`.
+install v0.1.4 with existing settings, run `bash install-release.sh v0.1.4 --no-config`.
 
 ### Verify a release
 
 For a manual check, download `install-release.sh`,
-`orca-otel-plugin-v0.1.3.tar.gz` and its `.sha256` file from
-[v0.1.3](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.3)
+`orca-otel-plugin-v0.1.4.tar.gz` and its `.sha256` file from
+[v0.1.4](https://github.com/GuanceCloud/orca-otel-plugin/releases/tag/v0.1.4)
 into an empty directory. Before running the script, compare all three hashes
 with an independently trusted copy of `SHA256SUMS`. Checksums from the same
 server detect corruption but cannot authenticate the source.
 
 ```bash
-sha256sum install-release.sh orca-otel-plugin-v0.1.3.tar.gz{,.sha256}
+sha256sum install-release.sh orca-otel-plugin-v0.1.4.tar.gz{,.sha256}
 ```
 
 On macOS, substitute `shasum -a 256` for `sha256sum`.
@@ -184,7 +179,7 @@ Keep the matching `.sha256` beside the archive. With the GTrace variables set,
 run the following command to skip downloads. The same [approval procedure](#approve-the-worker) applies.
 
 ```bash
-bash install-release.sh ./orca-otel-plugin-v0.1.3.tar.gz --type gtrace \
+bash install-release.sh ./orca-otel-plugin.tar.gz --type gtrace \
   --endpoint "$GTRACE_ENDPOINT" --x-token "$GTRACE_TOKEN"
 ```
 
@@ -193,7 +188,7 @@ bash install-release.sh ./orca-otel-plugin-v0.1.3.tar.gz --type gtrace \
 To update from a trusted static mirror, set `STATIC_BASE` to its root.
 
 ```bash
-bash install-release.sh v0.1.3 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
+bash install-release.sh v0.1.4 --oss-endpoint "${STATIC_BASE:?Set the mirror root}" --no-config
 ```
 
 The released `install-release.sh` uses `ORCA_OTEL_GITHUB_RELEASE_BASE`, then
@@ -223,12 +218,11 @@ A missing file, invalid JSON, invalid endpoint or any value other than
   non-sensitive values of up to 96 letters, digits, periods, underscores,
   spaces or hyphens.
 - `--enable` and `--disable` control collection in this file. Orca manages
-  host enablement separately. The installer restarts this worker after writing
-  settings.
+  host enablement separately. The running plugin reloads settings automatically.
 
 For a fresh installation with a local OTLP/HTTP collector, create the private
 file above with the following contents and run
-`bash install-release.sh latest --no-config`.
+`bash install-release.sh ./orca-otel-plugin.tar.gz --no-config`.
 Follow the same approval procedure.
 
 ```json
@@ -244,16 +238,13 @@ Follow the same approval procedure.
 }
 ```
 
-After manual edits, run `orca-ide plugin restart local.guance-gtrace`. On macOS, use
-`orca` in place of `orca-ide`. The next event starts the worker with the new settings.
-
 ### Change settings
 
 Omit `--no-config` to merge changes while preserving other settings and unknown
 keys. For example, to update and add two tags, run the following command.
 
 ```bash
-bash install-release.sh latest --tag env=prod --tag agent_name=orca
+bash install-release.sh ./orca-otel-plugin.tar.gz --tag env=prod --tag agent_name=orca
 ```
 
 ## Retained data
@@ -318,22 +309,22 @@ orca-ide plugin logs local.guance-gtrace
 orca plugin logs local.guance-gtrace
 ```
 
-Look for `Startup: ready`. If configuration is unavailable
-or disabled, or storage cannot open, fix it and restart the worker. A change
-to the queue ID, destination or headers pauses the running worker until you
-restore the original settings or restart with the new configuration.
+Look for `Startup: ready` and `Worker discovery: local inventory ready` or
+`Worker discovery: explicit local Runs`. A running plugin can still have
+collection disabled. Check the private configuration and storage permissions.
+A queue ID, destination or header change isolates pending work.
 
 Example worker output for two activities during a receiver outage:
 
 ```text
-[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.3
-[orca-otel-plugin] INFO agent=orca_lr Coverage: pane_activity, task snapshots only
+[orca-otel-plugin] INFO agent=orca_lr Startup: ready version=0.1.5
+[orca-otel-plugin] INFO agent=orca_lr Coverage: pane_activity, local Worker discovery
 [orca-otel-plugin] WARN agent=orca_lr activity=d20195f6680f executor=codex metrics failed HTTP 503 retry=1/3 delay_ms=1000
 [orca-otel-plugin] WARN agent=orca_lr activity=45e8a78e8c61 executor=unknown metrics failed HTTP 503 retry=1/3 delay_ms=1000
 ```
 
 - Set a distinct, non-secret `resourceAttributes.agent_name` for each instance
-  and restart after changing it. The log label defaults to `orca`. Use 1–32
+  before activation. The log label defaults to `orca`. Use 1–32
   ASCII characters starting with a letter, followed by letters, digits,
   periods, underscores or hyphens. Unsafe or credential-like labels and
   unavailable configurations produce `agent=unknown`.
@@ -432,137 +423,32 @@ Failures and cancellations carry bounded `error.type` values. Waiting and blocke
 
 ## Coordinator dispatch telemetry
 
-The installer also places a local coordinator entrypoint at
-`~/.config/orca-otel-plugin/bin/orca-otel` (`%USERPROFILE%\.config\orca-otel-plugin\bin\orca-otel.cmd`
-on Windows) without modifying your shell profile, Orca binaries, or host
-settings. It integrates directly into coordinator workflows without requiring
-manual `run-create` binding or copying `runId`, `taskId`, or `dispatchId` by hand.
+The approved plugin uses the bundled CLI on the local Desktop. It checks the
+Worker inventory at startup and every ten seconds while running. A bound
+inventory triggers explicit per-Run reads. It checks only settled supervised
+Workers with matching local resource ownership, top-level creator evidence,
+Task and Dispatch IDs and source timestamps. No pane or resume ID proves a
+parent. The plugin ignores legacy `workers` and `captureContent` settings.
 
-### Local coordinator integration for ordinary dispatches
+A verified task produces an `invoke_agent` root (`coordinator_operation`,
+task creation to completion) and a linked `worker (codex)` child
+(`worker_dispatch`, dispatch to settlement) for a confirmed Codex launch.
+Only a matched effective launch supplies `orca.executor`. Missing or conflicting
+evidence gives `unknown`. Each interval has its own duration metric. Keep
+`pane_activity` separate when counting work.
 
-This local build keeps the 0.1.3 version and the existing approval model.
-Use the archive from this checkout's `dist`, verified against its own
-`SHA256SUMS`. The public 0.1.3 archive lacks the observer. With an existing
-isolated configuration, install from that directory using
-`bash install-release.sh ./orca-otel-plugin-v0.1.3.tar.gz --no-config`.
-Review the fingerprint and approve explicitly as described above.
+The activation cutoff survives Desktop restart per destination. A completion
+in the overlapping whole second may be included. The latest dispatch per task
+must still be visible with positive durations and complete evidence within
+seven days. Remote, nested, unowned and unverifiable work is skipped. CLI
+responses may include text. Only metadata is used. See
+[verification limits](docs/product-research.md#desktop-discovery-on-14299).
 
-Add the following line once to the **local coordinator's startup and resume
-workflow**. Run it inside the coordinator, with its injected caller identity
-and the matching Orca launcher. Leave ordinary dispatch commands unchanged.
+### Optional explicit operation workflow
 
-```bash
-"$HOME/.config/orca-otel-plugin/bin/orca-otel" ensure
-```
-
-For a coordinator that follows written instructions, use this text.
-
-> At coordinator startup and resume, run `"$HOME/.config/orca-otel-plugin/bin/orca-otel" ensure` once. Continue with ordinary Orca commands even if telemetry is unavailable.
-
-`ensure` and `observe --background` share a single observer per caller and
-destination. After `{"ready":true}`, dispatch immediately. This confirms a
-durable activation time and a live local observer. It does not wait for a
-bound Run, a CLI read or network delivery. Startup confirmation waits up
-to five seconds. The observer has no six-hour cutoff. A supervisor restarts
-a crashed observer with backoff. Repeating `ensure` also recovers a dead or
-expired observer after a restart. A system reboot or loss of the supervisor
-requires the startup or resume step again. Use `observe` in the foreground
-if your workflow already supervises the process.
-
-Use `orca-otel observe --stop` from the same coordinator at shutdown to
-retire the local observer. Its next heartbeat detects the stop within about
-three seconds. Disabling collection or changing destinations also retires it.
-Run `ensure` after reconfiguration. Without a shutdown step, an idle observer
-can continue checking for the caller's bound Run every 30 seconds.
-
-The installer leaves coordinator instructions, shell and host settings
-unchanged. Orca 1.4.299 has no public coordinator startup callback. Its
-`coordinator-start` command is retired, and `agent hooks` manages status
-hooks. A pane session ID is a resume identifier. Installation alone cannot
-activate this path. No `workers` setting, Run ID, operation commands, JSON
-launch mode or manual settlement is needed.
-
-**First activation and recovery.** The first observer command for this
-destination and caller stores its activation time before querying Orca.
-Already completed tasks are skipped unless the exact dispatch is pending
-under an existing binding. A whole-second timestamp overlapping activation
-is retained because the host cannot order those events within the second.
-This can include a task completed less than a second before startup.
-In-flight tasks and completions during downtime remain eligible. Restarts
-and Run changes preserve the boundary. A fresh queue, endpoint, header set
-or caller gets a new boundary.
-
-The observer uses local `run-current`, then only `task-list --run <bound-id>
---brief --full --json`. It checks the latest `dispatch-show --task` against
-the injected creator session or terminal, Run, Task and top-level depth.
-It verifies a supervised local `worker-show --dispatch` and both dispatch
-timestamps. Full JSON responses can contain unrelated fields. Only
-metadata participates in observation. No inbox, global inventory,
-remote workers, nested dispatches or provider data are used. The latest
-dispatch for a task is the only one discoverable by this method. Removed
-records, missing local or creator evidence, tasks completed over seven days
-ago, invalid durations and missing terminal timestamps cannot be recovered.
-A previous Run must still be bound to resume verification after restart.
-
-Each read has a ten-second deadline and a 4 MiB output limit. At most two
-lookups run concurrently. Each pass checks up to twelve candidates,
-alternating newest and least recently checked. A proven different creator,
-nested dispatch or remote worker is skipped on subsequent passes for the
-same caller and task projection. Changes to status, dispatch ID or terminal
-timestamp allow another check. Missing evidence stays retryable. Passes
-wait at least five seconds. Pending verification uses a durable hash,
-a one-minute lease and exponential backoff capped at one minute. Only the
-original destination can resume it. Restarting the observer rediscovers
-lookup IDs through the same scope. Trace and metric delivery use the
-existing independent queues and retry limits. Native dispatch and message
-delivery never wait on this process.
-
-#### Controlled acceptance
-
-Use a disposable local coordinator with a loopback configuration and
-the matching Orca CLI. Start the observer above and use the normal
-coordinator entry point, for example with a synthetic task in a test workspace.
-
-```bash
-otel="$HOME/.config/orca-otel-plugin/bin/orca-otel"
-"$otel" ensure
-orca orchestration worker-start --spec "Report a synthetic success" --worktree current --agent codex
-"$otel" status --json
-```
-
-After Orca accepts completion, allow time for the next pass and CLI reads.
-For a verified Codex launch, inspect the OTLP child name
-`worker (codex)` and filter on `orca.scope=worker_dispatch`
-and `orca.executor=codex`. The root stays `invoke_agent`. Both spans retain
-`gen_ai.operation.name=invoke_agent` and the same Orca Resource, including
-`agent_runtime=orca`. The plugin uses a custom child span name. A viewer
-may display an operation label instead of the raw OTLP span name.
-
-Only `result.worker.startOptions.launch.effective.agent` on a matched
-worker receipt supplies executor evidence. The allowlist is `codex` and
-`antigravity`. The latter produces `worker (antigravity)`.
-Requests, defaults, provider models and pane observations
-cannot fill this field. Conflicting or unsupported evidence, old queued
-jobs and dispatches without evidence use `worker (unknown)`
-and `orca.executor=unknown`. The first settlement freezes the value across
-retries. Metrics retain their existing dimensions. Restart an older observer
-with `observe --stop` followed by `ensure` when upgrading the coordinator.
-
-Look for one `coordinator_operation` root with
-`orca.timing.basis=task_creation_to_completion` and one
-`worker_dispatch` child per verified single-dispatch task. Compare the
-root timestamps with Task `created_at` and `completed_at`, and the child
-with Dispatch `dispatchedAt` and `completedAt`. Check identical trace IDs,
-the root span ID as the child's parent, and two scope-specific duration
-points. Separate `pane_activity` traces remain independent. Do not sum
-these scopes as requests. `"$otel" observe --once` is a diagnostic pass
-that prints only `bound` and the newly verified count. Replaying a settled task
-must produce no new signals. In `status --json`, `observer` reports
-`ready`, `starting` or `inactive`. The `pendingVerification` count includes
-candidates awaiting evidence. A zero count alone does not demonstrate delivery.
-
-### Explicit operation workflow
-
+The compatibility command is installed at `~/.config/orca-otel-plugin/bin/orca-otel`
+(`orca-otel.cmd` on Windows). Its observer status describes the legacy
+coordinator process only. Automatic collection runs inside the plugin.
 
 Use the installed command and keep the returned operation ID. In these examples
 `$caller` is the Orca session handle and `$op` is the `opId` from the first command.
@@ -654,7 +540,7 @@ npm run check
 npm test
 "$cli" plugin test . --json
 "$cli" plugin check . --json
-npm run package -- v0.1.3
+npm run package -- v0.1.5
 (cd dist && sha256sum -c SHA256SUMS)
 tmp=$(mktemp -d)
 tar -xzf dist/orca-otel-plugin.tar.gz -C "$tmp"

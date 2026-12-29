@@ -321,11 +321,34 @@ test("disabled upgrade erases all legacy dispatch payloads and isolates even a m
   assert(!reopened.claim());
   reopened.db.close();
 });
-test("runtime never imports process launchers or uses dispatch and inbox commands", () => {
+test("only the scoped discovery adapter can query orchestration metadata", () => {
   for (const name of readdirSync("src").filter((f) => f.endsWith(".ts"))) {
     assert.doesNotMatch(
       readFileSync(join("src", name), "utf8"),
-      /child_process|worker-list|worker-show|task-list|inbox|launcher-path/,
+      /inbox|launcher-path|worker-read|worker-start|run-use|--from|--include-remote|--preamble/,
     );
+    if (!["launcher.ts", "discovery.ts"].includes(name))
+      assert.doesNotMatch(
+        readFileSync(join("src", name), "utf8"),
+        /child_process|worker-list|worker-show|task-list/,
+      );
   }
+});
+test("approval before configuration starts discovery without an event and disabling removes handlers", async (t) => {
+  const { file, save } = sandbox(t);
+  const api = host();
+  activate(api);
+  assert.equal(api.handlers.size, 0);
+  save({ enabled: true, endpoint: "http://127.0.0.1:1" });
+  await delay(850);
+  assert(api.handlers.has("agent.status.changed"));
+  const db = new Store(file, "other");
+  assert.equal(
+    db.db.prepare("SELECT count(*) n FROM coord_observers").get().n,
+    1,
+  );
+  save({ enabled: false });
+  await delay(850);
+  assert.equal(api.handlers.size, 0);
+  db.db.close();
 });

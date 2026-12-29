@@ -47,7 +47,7 @@ test("Linux and macOS resolve the IDE without executing a namesake or shell argu
 });
 
 test(
-  "installer uses the same command for inspection, installation, restart and removal",
+  "installer uses the same command for inspection, installation, verification and removal",
   { skip: process.platform !== "linux" },
   (t) => {
     const home = mkdtempSync(join(tmpdir(), "orca-path-"));
@@ -61,7 +61,7 @@ test(
     const log = join(home, "calls");
     const script = `#!/bin/sh
 echo "$0 $2" >>"$HOME/calls"
-echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"pluginKey":"local.guance-gtrace","contentHash":"${"b".repeat(64)}","version":"0.1.3","plugin":{"status":"idle"},"removed":true}}'
+echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace","version":"0.1.5","status":"running"}],"pluginKey":"local.guance-gtrace","contentHash":"${"b".repeat(64)}","version":"0.1.5","plugin":{"status":"idle"},"removed":true}}'
 `;
     const invoke = (options, ...args) =>
       execFileSync(
@@ -93,7 +93,7 @@ echo '{"ok":true,"result":{"plugins":[{"pluginKey":"local.guance-gtrace"}],"plug
           "inspect",
           "inspect",
           "install",
-          "restart",
+          "list",
           "list",
           "uninstall",
         ].map((action) => expected + " " + action),

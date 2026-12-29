@@ -8,7 +8,7 @@ Linux Desktop 1.4.299, updated 2026-12-18 for the native activity candidate. See
 
 Manifest v2 enables a trusted-worker with agent:read. The agent.status.changed event defines window boundaries. Two synchronous hooks observe terminal attempts through agent.launch.before and agent.prompt.before. Both handlers return without rewriting or denying a request. The host passes command, environment and prompt data, which the plugin ignores. Structured routes may bypass both hooks. The runtime installs no tool or history handlers. Delivery order, replay and exactly-once delivery are undocumented. Deactivation can wait up to two seconds.
 
-A prior structured Chat sample received eight working notifications and one done/success. The sessionId matched the underlying thread, and terminalId was missing. No launch, prompt or tool hooks were observed in that chat. The public payload supplies no run, task, dispatch, creator, role or Orca turn ID. Agent lists may contain titles or message excerpts. Worker process accounting and dispatch results have separate lifetimes. The native worker never queries CLI snapshots, private databases, provider logs or transcripts. The installation CLI is separate from event processing.
+A prior structured Chat sample received eight working notifications and one done/success. The sessionId matched the underlying thread, and terminalId was missing. No launch, prompt or tool hooks were observed in that chat. The public payload supplies no run, task, dispatch, creator, role or Orca turn ID. Agent lists may contain titles or message excerpts. Worker process accounting and dispatch results have separate lifetimes. The pane handler never queries the CLI. The separate dispatch poller uses public local CLI projections. Neither reads private host databases, provider logs or transcripts.
 
 ## Identity and lifecycle
 
@@ -21,7 +21,7 @@ A prior structured Chat sample received eight working notifications and one done
 | done and agreeing main agent state with explicit outcome | interval end | independent invoke_agent and gen_ai.workflow.duration |
 | ambiguous done | close the window without export | none |
 
-A one-use terminal hint can annotate a fresh window within five seconds. It cannot prove acceptance, role or causality. A workspace-scoped agents.list lookup at working and an optional refresh after 1.1 seconds provide executor and task observations. A completion lookup can fill in missing executor evidence. A match requires one terminal with the same state and timestamp and no conflicting resume IDs. Task titles, prompts, commands and environment variables are never inspected. The plugin stores enum values and a launch flag, discarding raw workspace, terminal and session IDs. Only an explicit null task indicates absence at the snapshot. Conflicts yield unknown. Host caching can obscure short assignments or briefly retain an earlier task. No parentSpanId or session alias is constructed. The name invoke_agent follows the workflow convention within the Orca resource. This measures a pane transition interval with a main-agent outcome. Neither the identity of a user request nor its exact boundaries are available. Internal activities such as title generation cannot be classified if projected identically. The plugin cannot distinguish a Bot from an ordinary Chat or a Worker from its creator. Their tests exercise identical status shapes under distinct synthetic pane keys.
+A one-use terminal hint can annotate a fresh window within five seconds. It cannot prove acceptance, role or causality. A workspace-scoped agents.list lookup at working and an optional refresh after 1.1 seconds provide executor and task observations. A completion lookup can fill in missing executor evidence. A match requires one terminal with the same state and timestamp and no conflicting resume IDs. Task titles, prompts, commands and environment variables are never inspected. The plugin stores enum values and a launch flag, discarding raw workspace, terminal and session IDs. Only an explicit null task indicates absence at the snapshot. Conflicts yield unknown. Host caching can obscure short assignments or briefly retain an earlier task. No parentSpanId or session alias is constructed. The name invoke_agent follows the workflow convention within the Orca resource. This measures a pane transition interval with a main-agent outcome. Neither the identity of a user request nor its exact boundaries are available. Internal activities such as title generation cannot be classified if projected identically. Pane events alone cannot distinguish a Bot from an ordinary Chat or a Worker from its creator. Their tests exercise identical status shapes under distinct synthetic pane keys.
 
 ## Execution signals deliberately excluded
 
@@ -31,7 +31,7 @@ There is no evidence for per-call provider, model, token, cache, reasoning, TTFT
 
 The orchestrator uses native events, a private SQLite database for sanitized state and a minimal OTLP/HTTP protobuf writer. This keeps the worker independent of npm and host SDK versions. A separate generated OpenTelemetry decoder validates the wire format. Only small local state operations run on the worker event handler. Network requests are asynchronous, time limited to 100–5000 ms and never follow redirects.
 
-SQLite serializes updates. A high-water mark per pane drops duplicate and older transitions. Equal timestamps cannot distinguish two transitions. A transaction closes an interval and inserts one job per signal. An atomic 30-second lease protects each HTTP upload. Success deletes only that signal's job. Each signal independently retries transient failures after 1, 2 and 4 seconds, then drops the exhausted job. Legacy Worker dispatch payloads are cleared on activation and cannot be claimed. The worker drains on startup, after done and every two seconds while running. Orca may start the worker lazily. No delivery occurs while it is stopped. State expires after seven days by last touch or queue creation. Restart before a terminal event preserves an observed start. Long gaps, missing events, late outcomes and clock changes can lose or conflate windows. Replays beyond retention, crash after remote acceptance or timeout after acceptance can duplicate delivery. This is not an exactly-once transport.
+SQLite serializes updates. A high-water mark per pane drops duplicate and older transitions. Equal timestamps cannot distinguish two transitions. A transaction closes an interval and inserts one job per signal. An atomic 30-second lease protects each HTTP upload. Success deletes only that signal's job. Each signal independently retries transient failures after 1, 2 and 4 seconds, then drops the exhausted job. Legacy Worker dispatch payloads are cleared on activation and cannot be claimed. The worker drains on startup, after done and every two seconds while running. Orca keeps approved hook workers warm. No delivery occurs while it is stopped. State expires after seven days by last touch or queue creation. Restart before a terminal event preserves an observed start. Long gaps, missing events, late outcomes and clock changes can lose or conflate windows. Replays beyond retention, crash after remote acceptance or timeout after acceptance can duplicate delivery. This is not an exactly-once transport.
 
 ## Native candidate verification
 
@@ -55,44 +55,37 @@ The removal matrix in README.md includes synthetic pending jobs, placeholder SQL
 The destination regression uses two loopback HTTP receivers, a CLI stub, the real installer configuration merge, and the native worker module in Node. Two signals fail on the original endpoint. After changing only the endpoint a new pair fails on the second receiver. Editing only X-Token in the retained file isolates both old pairs, even without a queueId change. The next Trace succeeds and its Metric fails. A --no-config update preserves file bytes and retries just that Metric. The test makes all retries eligible and checks payloads and SQLite bytes for synthetic credentials. The token is required in the private configuration and HTTP authentication header.
 
 
-## Coordinator discovery on 1.4.299
+## Desktop discovery on 1.4.299
 
-Generated plugin declarations expose workspace, editor and agent status
-events. With agent:read the only task projection in agents.list is a title.
-The coordinator's public CLI has a different caller and workspace access.
-The run-current handler resolves the injected session or live terminal.
-A worker-list call without a Run can fall back to all Runs. It is never used.
-The observer supplies the nonlegacy current Run explicitly to task-list and
-uses dispatch-show without a preamble because worker-show exposes the creator
-dispatch ID but lacks the creator session. Only a matching first-level
-creator and local worker projection authorize a native binding.
+The host starts approved hook workers and exempts them from ordinary idle
+reaping. The CLI restart command can leave one idle until another event.
+The installer therefore verifies the running version and writes configuration
+after approval. The worker watches for that write and scope changes. Disabling
+or removing the plugin cancels its reads and timers. No detached observer is
+started. Desktop startup reopens the same private queue and cutoff.
 
-Task creation and completion are real orchestration boundaries. They do not
-identify an agent turn. Dispatch verification requires matching IDs and
-source timestamps even when the child finishes later. No timing comparison
-or pane activity creates a relationship. Legacy explicit receipts retain
-their operation ownership. Native records cannot be recovered after the
-host loses the current binding or replaces the task's latest dispatch.
-Coordinator tests exercise synthetic public CLI projections on loopback.
-Live coordinator permission and field availability still need confirmation.
+The bundled CLI runs without inherited caller, terminal, pairing or launcher
+overrides. Each local read has a ten-second deadline and 4 MiB limit.
+The poller refreshes the first worker-list page and advances through history.
+If the CLI infers a bound terminal, the plugin uses concise run-list IDs and
+explicit worker-list --run pages. It never uses that caller as the creator.
+It validates scope, pagination, terminal states, local custody and projection
+before requesting dispatch-show without a preamble. A matching creator,
+depth and dispatch authorize task-list limited to the Run and terminal status
+with --brief. Only then does it verify worker-show. Starting, stopping and
+federated Workers can have reconciliation effects on that command and are
+excluded before lookup. Public responses can contain unrelated fields.
+Task text, reports, terminal content and provider data are ignored.
 
+The existing operation and dispatch tables enforce ownership across legacy
+and desktop observers. A verified task supplies the root interval, independent
+of the child's end. Trace and metric uploads retain separate leases. Only
+the latest dispatch is visible through dispatch-show. A missing resource,
+ambiguous identity, zero duration, superseded task or expired projection
+can prevent recovery. A Desktop restart can recover eligible settled work
+once its evidence is visible again.
 
-### Coordinator startup and activation
-
-The 1.4.299 CLI help marks orchestration coordinator-start as retired and
-describes agent hooks as Orca-managed status hooks. The generated host
-event union contains workspace, editor and agent status events. Neither
-the launch nor prompt hook proves that an agent is a coordinator or that
-a worker was created. The host starts trusted plugin code on demand without
-the coordinating caller. No supported startup callback in these surfaces
-can bind the current Run. The installed ensure command therefore runs in
-the coordinator's own startup or resume workflow.
-
-A durable boundary uses the caller hash and destination scope. The
-coordinator obtains a lease before acknowledging readiness and renews
-independently of slow reads. Expiry, owner replacement and process failure
-cannot reset the activation time. A new observer can recover in-flight
-work through the same public projections. Whole-second completion times
-are intervals for eligibility only. Export preserves source timestamps.
-Negative evidence is scoped to the caller and task projection and does
-not grant ownership to another observer.
+A disposable Linux Desktop loaded the plugin on fresh installation and
+upgrade from 0.1.4. The inventory was empty. tests/discovery.mjs uses
+synthetic CLI projections and loopback protobuf delivery. Live supervised
+dispatch, macOS and Windows Desktop remain separate acceptance checks.

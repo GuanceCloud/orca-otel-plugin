@@ -111,6 +111,9 @@ function review(data, { source, contentHash, version }) {
   console.error(
     "Orca supplies commands, environment variables and prompts. This plugin ignores their contents and lets requests continue.",
   );
+  console.error(
+    "The worker uses the bundled local Orca CLI to verify settled Worker metadata across Runs.",
+  );
   console.error("Fingerprint: " + fingerprint);
   return fingerprint;
 }
@@ -503,6 +506,21 @@ function install() {
     !["idle", "running", "active", "enabled"].includes(result.plugin?.status)
   )
     fail("Orca did not confirm an enabled installation");
+  // On Desktop 1.4.299 restart stops a warm worker until another event.
+  // Let the hook worker reload settings and verify the actual installed version.
+  for (let attempt = 0; ; attempt++) {
+    const rows = host("list").plugins.filter((p) => p.pluginKey === key);
+    if (
+      rows.length === 1 &&
+      rows[0].version === manifest.version &&
+      !rows[0].isDev &&
+      !rows[0].needsReconsent &&
+      rows[0].status === "running"
+    )
+      break;
+    if (attempt === 4) fail("Orca did not start the installed plugin version.");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+  }
   const entrypoint = manageBin
     ? installOwnedBin(cliScript, cliHelper, pluginSrc)
     : undefined;
@@ -518,7 +536,6 @@ function install() {
     } finally {
       rmSync(tmp, { force: true });
     }
-    host("restart", key);
   }
   console.log(
     "Installed " +
