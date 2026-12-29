@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { discovery } from "./discovery.ts";
 import { hooks } from "./hooks.ts";
 import { resolver } from "./source.ts";
 import type { OrcaWorkerApi } from "orca/worker";
@@ -11,7 +12,38 @@ import { Store } from "./store.ts";
 
 let stop: (() => Promise<void>) | undefined;
 export default function activate(orca: OrcaWorkerApi) {
-  const initial = readConfig();
+  // Host approval can start the worker before the installer commits settings.
+  // Keep the approved hook worker alive across atomic config replacements.
+  let closed = false,
+    changing = false;
+  let config = readConfig();
+  let dispose = start(orca, config);
+  let transition: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (closed || changing) return;
+    const next = readConfig();
+    if ((next && queueScope(next)) === (config && queueScope(config))) return;
+    changing = true;
+    transition = Promise.resolve(dispose?.())
+      .then(() => {
+        if (closed) return;
+        config = next;
+        dispose = start(orca, config);
+      })
+      .catch(() => diagnostics(orca).report("Configuration reload unavailable"))
+      .finally(() => {
+        changing = false;
+      });
+  }, 500);
+  timer.unref();
+  stop = async () => {
+    closed = true;
+    clearInterval(timer);
+    if (changing) await transition;
+    else await dispose?.();
+  };
+}
+function start(orca: OrcaWorkerApi, initial: ReturnType<typeof readConfig>) {
   const log = diagnostics(orca, initial);
   const resolve = resolver(orca);
   const file = join(root(), "activity.sqlite");
@@ -51,11 +83,9 @@ export default function activate(orca: OrcaWorkerApi) {
     return log.report("Startup: storage unavailable", "ERROR");
   }
   log.report("Startup: ready", "INFO");
-  log.report("Coverage: pane_activity, task snapshots only", "INFO");
+  log.report("Coverage: pane_activity, local Worker discovery", "INFO");
   if (initial.workers || initial.captureContent === "worker")
-    log.report(
-      "Legacy Worker settings ignored, dispatch collection and text capture disabled",
-    );
+    log.report("Legacy Worker settings ignored, text capture disabled");
   let closed = false;
   const hints = hooks(orca, () => !closed && !paused);
   const timers = new Map<string, NodeJS.Timeout>();
@@ -148,15 +178,21 @@ export default function activate(orca: OrcaWorkerApi) {
       log.report("Event processing or storage failed", "ERROR");
     }
   });
+  const workers = discovery(store, () => !closed && !!current(), log.report);
+  void workers.tick();
+  const poll = setInterval(() => void workers.tick(), 10000);
+  poll.unref();
   const timer = setInterval(flush, 2000);
   timer.unref();
   flush();
-  stop = async () => {
+  return async () => {
     closed = true;
     sub.dispose();
     hints.dispose();
     cancelAll();
     clearInterval(timer);
+    clearInterval(poll);
+    await workers.stop();
     await pending;
     log.summary(Infinity);
     store.db.close();
