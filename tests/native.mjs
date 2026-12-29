@@ -18,7 +18,6 @@ import activate, { deactivate } from "../src/main.ts";
 import { Store } from "../src/store.ts";
 import { hooks } from "../src/hooks.ts";
 import { resolver } from "../src/source.ts";
-import { encode } from "../src/export.ts";
 
 function decode(bytes) {
   const [resource] =
@@ -277,19 +276,16 @@ test("late results cannot relabel closed, blocked or reused windows", (t) => {
   record("working", 5);
   db.sample("p", 3, "codex", "present");
   record("done", 6);
-  for (const expected of [
-    "absent_at_snapshot",
-    "absent_at_snapshot",
-    "unknown",
-    "unknown",
+  for (const [start, signal, task] of [
+    [1, "traces", "absent_at_snapshot"],
+    [1, "metrics", "absent_at_snapshot"],
+    [5, "metrics", null],
   ]) {
     const job = db.claim();
-    assert.equal(
-      decode(encode(job, {}).traces)["orca.task.observation"],
-      expected,
-    );
+    assert.deepEqual([job.start, job.signal, job.task], [start, signal, task]);
     db.finish(job, true);
   }
+  assert(!db.claim());
   db.db.close();
 });
 test("disabled upgrade erases all legacy dispatch payloads and isolates even a matching queue", async (t) => {
@@ -351,4 +347,53 @@ test("approval before configuration starts discovery without an event and disabl
   await delay(850);
   assert.equal(api.handlers.size, 0);
   db.db.close();
+});
+
+test("failed and timed out completion lookups release only duration metrics", async (t) => {
+  const { save } = sandbox(t);
+  const received = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    assert(!body.includes("PRIVATE"));
+    assert(req.url.endsWith("metrics"));
+    const metric =
+      proto.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest.decode(
+        body,
+      ).resourceMetrics[0].scopeMetrics[0].metrics[0];
+    received.push(metric.histogram.dataPoints[0].sum);
+    res.end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  save({
+    enabled: true,
+    endpoint: "http://127.0.0.1:" + server.address().port,
+  });
+  let calls = 0;
+  const api = host(async () => {
+    if (++calls === 1) throw Error("PRIVATE");
+    await delay(180);
+    return {
+      agents: [
+        { terminalId, state: "done", stateStartedAt: 3001, agent: "codex" },
+      ],
+    };
+  });
+  activate(api);
+  for (const [index, at] of [1, 2001].entries()) {
+    api.fire("agent.status.changed", {
+      ...event("working", at),
+      workspaceId: null,
+    });
+    api.fire("agent.status.changed", event("done", at + 1000));
+    for (let i = 0; i < 300 && received.length <= index; i++) await delay(10);
+    await delay(220);
+  }
+  await deactivate();
+  assert.equal(calls, 2);
+  assert.deepEqual(received, [1, 1]);
+  assert.doesNotMatch(api.logs.join(" "), /PRIVATE|traces accepted/);
 });

@@ -737,13 +737,18 @@ test("HTTP 503 retries only failed signal via flush and shares SQLite queue with
       receivedAt: 1400,
       mainAgent: { state: "done", stateStartedAt: 1400, outcome: "success" },
     });
-    for (let i = 0; i < 60 && s.received.length < 5; i++) await delay(20);
+    for (let i = 0; i < 60 && s.received.length < 4; i++) await delay(20);
     await deactivate();
   } finally {
     process.env.HOME = oldHome;
   }
   await s.runCli(["op-end", "--at", "1500", "--json"]);
-  assert.equal(s.received.length, 7);
+  assert.equal(s.received.length, 6);
+  assert.equal(s.received[3].url, "/v1/metrics");
+  const point = decodeMetrics(s.received[3].body)[0].scopeMetrics[0].metrics[0]
+    .histogram.dataPoints[0];
+  assert.equal(attrs(point.attributes)["orca.scope"], "pane_activity");
+  assert.equal(point.sum, 0.1);
 
   const scopes = s.received
     .filter((r) => r.url === "/v1/traces")
@@ -753,11 +758,7 @@ test("HTTP 503 retries only failed signal via flush and shares SQLite queue with
           "orca.scope"
         ],
     );
-  assert.deepEqual(scopes, [
-    "worker_dispatch",
-    "pane_activity",
-    "coordinator_operation",
-  ]);
+  assert.deepEqual(scopes, ["worker_dispatch", "coordinator_operation"]);
   const db = new DatabaseSync(s.dbPath);
   assert.equal(db.prepare("SELECT count(*) AS n FROM jobs").get().n, 0);
   db.close();

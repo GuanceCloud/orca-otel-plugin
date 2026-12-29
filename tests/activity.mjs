@@ -65,9 +65,10 @@ test("no identity, unconfirmed result, stale events, waiting, consecutive activi
   record("working", 19);
   record("done", 18, "success");
   record("done", 20, "failure");
-  for (const n of [10, 10, 19, 19]) {
+  for (const n of [10, 19]) {
     const job = db.claim();
     assert.equal(job.start, base + n);
+    assert.equal(job.signal, "metrics");
     db.finish(job, true);
   }
   assert.equal(db.claim(), undefined);
@@ -78,6 +79,7 @@ test("two writers, restart, expired lease and independent signal completion", (t
   const a = new Store(file, "fixture"),
     b = new Store(file, "fixture");
   for (const s of [a, b]) s.record(sanitize(event("p", "working", 10)));
+  a.sample(sanitize(event("p", "working", 10)).pane, base + 10, "codex");
   for (const s of [b, a]) s.record(sanitize(event("p", "done", 20, "success")));
   const tr = a.claim(),
     mt = b.claim();
@@ -148,8 +150,11 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
   const file = fixture(t);
   const store = new Store(file, "fixture");
   const outcomes = ["success", "failure", "cancellation"];
-  for (const pane of ["chat", "bot", "worker"])
-    store.record(sanitize(event(pane, "working", 10)));
+  for (const pane of ["chat", "bot", "worker"]) {
+    const start = sanitize(event(pane, "working", 10));
+    store.record(start);
+    store.sample(start.pane, start.at, "codex");
+  }
   for (const [i, pane] of ["chat", "bot", "worker"].entries())
     store.record(sanitize(event(pane, "done", 1510, outcomes[i])));
   for (let i = 0; i < 6; i++) {
@@ -209,7 +214,7 @@ test("synthetic Chat, Bot and Worker share the same public shape; decode both si
   }
   assert.equal(ids.size, 3);
 });
-test("worker restart after HTTP 503 replays only metrics", async (t) => {
+test("unattributed pane retries only metrics after HTTP 503 and restart", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "retry-"));
   const old = process.env.HOME;
   process.env.HOME = home;
@@ -217,7 +222,7 @@ test("worker restart after HTTP 503 replays only metrics", async (t) => {
   const requests = [];
   const server = createServer((req, res) => {
     requests.push(req.url);
-    if (requests.length === 2) res.statusCode = 503;
+    if (requests.length === 1) res.statusCode = 503;
     res.end();
   });
   t.after(async () => {
@@ -254,18 +259,18 @@ test("worker restart after HTTP 503 replays only metrics", async (t) => {
   activate(host);
   await new Promise((resolve) => setImmediate(resolve));
   emit(event("example", "done", 100, "success"));
-  for (let i = 0; i < 80 && requests.length < 2; i++)
+  for (let i = 0; i < 80 && requests.length < 1; i++)
     await new Promise((r) => setTimeout(r, 50));
   await deactivate();
-  assert.deepEqual(requests, ["/v1/traces", "/v1/metrics"]);
+  assert.deepEqual(requests, ["/v1/metrics"]);
   await new Promise((r) => setTimeout(r, 1100));
   activate(host);
   emit(event("example", "working", 1));
   emit(event("example", "done", 100, "success"));
-  for (let i = 0; i < 50 && requests.length < 3; i++)
+  for (let i = 0; i < 50 && requests.length < 2; i++)
     await new Promise((r) => setTimeout(r, 50));
   await deactivate();
-  assert.deepEqual(requests, ["/v1/traces", "/v1/metrics", "/v1/metrics"]);
+  assert.deepEqual(requests, ["/v1/metrics", "/v1/metrics"]);
 });
 test("retained jobs and open windows belong only to their original configuration", (t) => {
   const file = fixture(t);
@@ -279,8 +284,8 @@ test("retained jobs and open windows belong only to their original configuration
   assert(!b.claim());
   b.db.close();
   const restored = new Store(file, "old");
-  assert.equal(restored.claim().signal, "traces");
   assert.equal(restored.claim().signal, "metrics");
+  assert(!restored.claim());
   restored.db.close();
 });
 
@@ -288,6 +293,11 @@ test("legacy migration and late lookup cannot change a leased pair", (t) => {
   const file = fixture(t);
   const previous = new Store(file, "fixture");
   previous.record(sanitize(event("pane", "working", 1)));
+  previous.sample(
+    sanitize(event("pane", "working", 1)).pane,
+    base + 1,
+    "codex",
+  );
   previous.record(sanitize(event("pane", "done", 2, "success")));
   previous.db.exec("ALTER TABLE jobs DROP COLUMN executor");
   previous.db.close();
@@ -310,4 +320,82 @@ test("executor enriches the span without changing metric dimensions", () => {
     ],
     "codex",
   );
+});
+
+test("pane evidence, held lookups, restart deadlines and late delivery", (t) => {
+  const file = fixture(t);
+  let store = new Store(file, "scope");
+  const queue = (pane, agent, task, lookup = true) => {
+    store.record({ pane, state: "working", at: 1 }, false, {
+      inputKind: "launch",
+      launched: true,
+    });
+    store.sample(pane, 1, agent, task);
+    return store.record(
+      { pane, state: "done", at: 2, outcome: "success" },
+      lookup,
+    ).lookupStart;
+  };
+  function take(expected, now = Date.now()) {
+    const signals = [];
+    for (let job; (job = store.claim(now));) {
+      signals.push(job.signal);
+      store.finish(job, true);
+    }
+    assert.deepEqual(signals.sort(), expected);
+  }
+  const both = ["metrics", "traces"];
+  for (const task of ["present", "absent_at_snapshot"]) {
+    assert.equal(queue(task, "unknown", task), 1);
+    take([], 0);
+    store.identify(task, 1, "unknown");
+    take(both);
+  }
+  assert.equal(queue("executor", "antigravity"), undefined);
+  take(both);
+  queue("resolved", "unknown");
+  take([], 0);
+  store.identify("resolved", 1, "codex");
+  store.identify("resolved", 1, "unknown");
+  const rows = store.db.prepare("SELECT executor,launched FROM jobs").all();
+  assert(rows.every((r) => r.executor === "codex" && r.launched === 1));
+  take(both);
+  queue("miss", "unknown");
+  store.identify("miss", 1, "unknown");
+  store.identify("miss", 1, "codex");
+  take(["metrics"]);
+  queue("restart", "unknown");
+  queue("known", "unknown", "present");
+  store.db.close();
+  store = new Store(file, "scope");
+  take([], 0);
+  const later = Date.now() + 1000;
+  const leased = store.claim(later);
+  assert.equal(leased.signal, "metrics");
+  store.identify("restart", 1, "codex");
+  store.finish(leased, false);
+  store.identify("restart", 1, "antigravity");
+  take(["metrics", "metrics", "traces"], later + 2000);
+  store.db.close();
+});
+
+test("upgrade preserves queued unknown traces and partial deliveries", (t) => {
+  const file = fixture(t);
+  const old = new Store(file, "scope");
+  const insert = old.db.prepare(
+    "INSERT INTO jobs(pane,start,end,outcome,signal,tries,created) VALUES(?,1,2,'success',?,?,?)",
+  );
+  for (const signal of ["metrics", "traces"]) {
+    insert.run("scope:pair", signal, 0, Date.now());
+    insert.run("scope:" + signal, signal, 1, Date.now());
+  }
+  old.db.close();
+  const store = new Store(file, "scope");
+  for (const signal of ["metrics", "metrics", "traces", "traces"]) {
+    const job = store.claim();
+    assert.equal(job.signal, signal);
+    store.finish(job, true);
+  }
+  assert(!store.claim());
+  store.db.close();
 });

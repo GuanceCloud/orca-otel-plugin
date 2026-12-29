@@ -1,9 +1,8 @@
 # Orca Telemetry
 
-Starting with this 0.1.5 build, installation with telemetry enabled automatically
-collects verified local Worker dispatches alongside independent pane activity.
-Use the matching local archive until this version is published. The published
-0.1.4 archive still needs a separate coordinator observer.
+With telemetry enabled, Orca Telemetry automatically collects verified local
+Worker dispatches and measures pane activity. This local build keeps the
+duration metric and skips the standalone trace for [unattributed panes](#pane-signals).
 
 Keep Orca Desktop 1.4.299 or later running with **Settings > Plugins** turned on.
 Use Node.js 24 and the matching Orca IDE CLI. After approval, dispatch Workers
@@ -328,16 +327,16 @@ Example worker output for two activities during a receiver outage:
   ASCII characters starting with a letter, followed by letters, digits,
   periods, underscores or hyphens. Unsafe or credential-like labels and
   unavailable configurations produce `agent=unknown`.
-- Match `activity` against the first 12 hexadecimal characters of the span's
+- When a trace is present, match `activity` against the first 12 hexadecimal characters of the span's
   `orca.activity.id`. Both signals and their retries share this prefix.
   No new metric dimensions are added.
 - `executor` is the allowlisted agent observed on a matching pane. Use
   [task observations](#task-observations) on the trace to check task visibility.
 - `traces accepted` and `metrics accepted` indicate HTTP acceptance only.
-  Verify both signals in the destination to confirm ingestion. Empty 2xx
+  Verify the expected signals in the destination to confirm ingestion. Empty 2xx
   responses and valid OTLP acknowledgements are supported. Unexpected bodies
   such as HTML, malformed responses and bodies over 64 KiB count as failures.
-- Each activity has independent trace and metric jobs. For example,
+- Each queued signal retries independently. For example,
   `metrics failed HTTP 503 retry=1/3 delay_ms=1000` schedules the first
   metric retry. Delays are 1, 2 and 4 seconds before eligibility. The worker
   polls every two seconds. Failure counts survive restarts and upgrades.
@@ -355,9 +354,8 @@ Example worker output for two activities during a receiver outage:
 
 ## Task observations
 
-The runtime uses Orca's public plugin API. It never launches a CLI, reads
-inboxes, searches Runs or opens Orca's private storage. Installation and
-manual status checks still use the CLI.
+Pane attribution uses Orca's public plugin API. The separate Worker discovery
+process uses the bundled CLI. Neither reads Orca's private storage.
 
 ```mermaid
 flowchart TD
@@ -371,9 +369,9 @@ flowchart TD
   M --> R["Refresh once if still working"]
   R --> D{"Confirmed done with a start?"}
   U --> D
-  D -->|Yes| Q["Freeze pane attributes in local queue"]
+  D -->|Yes| Q["Finish or time out the completion lookup"]
   D -->|No| X["Skip unconfirmed activity"]
-  Q --> T["Trace with observations"]
+  Q -->|Known executor or task observation| T["Trace with observations"]
   Q --> G["Duration metric"]
 ```
 
@@ -410,7 +408,22 @@ The same pane can host multiple activities. Chat, Bot and Worker status
 events share a schema. The plugin collects no transcripts, tool calls,
 model calls or token counts.
 
-Filter on `orca.layer=orchestration` and `agent_runtime=orca`. The `invoke_agent` root represents pane activity, tagged `orca.scope=pane_activity`. It has no parent or execution children. Do not add this workflow to execution-layer request totals. `gen_ai.workflow.duration` is a DELTA histogram in seconds derived from the same interval. Its point attributes are `orca.scope`, `final_status` and `status`. The trace-only `orca.activity.id` is a SHA-256 fingerprint, independent of any session or turn ID.
+Filter on `orca.layer=orchestration`, `agent_runtime=orca` and
+`orca.scope=pane_activity` for pane durations. Each confirmed interval
+contributes one `gen_ai.workflow.duration` DELTA histogram point in seconds
+with `orca.scope`, `final_status` and `status`.
+
+After any completion lookup finishes or times out, a pane with both
+`orca.task.observation=unknown` and `orca.executor=unknown` sends only
+the metric. A known executor or either task observation (`present` or
+`absent_at_snapshot`) also produces an independent `invoke_agent` root.
+Its `orca.activity.id` is a SHA-256 fingerprint. Exclude pane intervals
+from execution-layer request totals.
+
+Upgrading leaves historical traces visible and preserves queued pane
+deliveries. Filter traces by `orca.scope=coordinator_operation` for
+coordinator roots or `orca.scope=worker_dispatch` for linked Workers.
+These traces remain automatic even when the executor is unknown.
 
 | Host outcome                    | final_status | Span status | Metric status |
 | ------------------------------- | ------------ | ----------- | ------------- |
@@ -576,5 +589,5 @@ For a native console smoke test, use an isolated Windows account and disposable
 Orca Desktop profile with a loopback collector and synthetic token. Verify
 Enter declines with exit 3 and no new configuration. Review the fingerprint
 before testing a single affirmative retry. Confirm an enabled plugin and
-both signals for a synthetic working-to-done interval. Repeat with the native
+both signals for a synthetic working-to-done interval with a known executor. Repeat with the native
 launcher and its bundled `.cmd` shim, then uninstall and purge the test data.

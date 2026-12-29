@@ -1,3 +1,4 @@
+import { executor, observation } from "./source.ts";
 import type { PluginEvents } from "orca/host";
 import { createHash } from "node:crypto";
 
@@ -53,3 +54,10 @@ export function sanitize(event: Event) {
   return { pane, state, at, outcome };
 }
 export type Change = NonNullable<ReturnType<typeof sanitize>>;
+
+// Explicit absence is an observation. Launch and input hints alone prove neither field.
+export function paneSignals(agent: unknown, task: unknown) {
+  return executor(agent) === "unknown" && observation(task) === "unknown"
+    ? (["metrics"] as const)
+    : (["traces", "metrics"] as const);
+}

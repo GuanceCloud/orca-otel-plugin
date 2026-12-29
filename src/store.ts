@@ -2,7 +2,7 @@ import type { Hint } from "./hooks.ts";
 import { executor, type Observation } from "./source.ts";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import type { Change, Interval } from "./activity.ts";
+import { paneSignals, type Change, type Interval } from "./activity.ts";
 import type { Signal } from "./export.ts";
 
 const retention = 7 * 86400000;
@@ -180,15 +180,21 @@ export class Store {
             const insert = db.prepare(
               "INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,executor,task,inputKind,launched) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             );
-            for (const signal of ["traces", "metrics"])
+            // Hold the guaranteed signals until lookup completes. If the process
+            // stops, the deadline releases them with the last known evidence.
+            const now = Date.now();
+            for (const signal of paneSignals(
+              previous?.executor,
+              previous?.task,
+            ))
               insert.run(
                 e.pane,
                 start,
                 e.at,
                 e.outcome,
                 signal,
-                Date.now(),
-                queued ? Date.now() + 150 : 0,
+                now,
+                queued ? now + 150 : 0,
                 previous?.executor ?? null,
                 previous?.task ?? null,
                 previous?.inputKind ?? null,
@@ -239,14 +245,48 @@ export class Store {
       )
       .run(value, value, task ?? null, task ?? null, this.prefix + pane, at);
   }
-  // Never relabel a pair after either job could have been claimed.
-  identify(pane: string, start: number, executor: string) {
-    this.db
-      .prepare(
-        `UPDATE jobs SET executor=?, due=0 WHERE pane=? AND start=?
-      AND 2=(SELECT count(*) FROM jobs WHERE pane=? AND start=? AND tries=0 AND owner IS NULL AND executor IS NULL)`,
-      )
-      .run(executor, this.prefix + pane, start, this.prefix + pane, start);
+  // Only an unclaimed initial hold can gain a trace. Leave legacy jobs,
+  // expired holds and retries alone, even if one signal has already gone.
+  identify(pane: string, start: number, type: string) {
+    const db = this.db;
+    const key = this.prefix + pane;
+    const agent = executor(type);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const now = Date.now();
+      const held = db
+        .prepare(
+          `UPDATE jobs SET executor=?, due=0 WHERE pane=? AND start=?
+         AND meta IS NULL AND dispatch IS NULL AND executor IS NULL
+         AND owner IS NULL AND tries=0 AND due>?
+         RETURNING signal,task`,
+        )
+        .all(agent, key, start, now);
+      // A task observation already reserved both signals. Never rebuild
+      // a missing half of such a pair or relabel the other half.
+      if (
+        !held.length ||
+        held.length !== paneSignals(null, held[0].task).length
+      ) {
+        db.exec("ROLLBACK");
+        return;
+      }
+      if (
+        held.length === 1 &&
+        held[0].signal === "metrics" &&
+        agent !== "unknown"
+      ) {
+        db.prepare(
+          `INSERT OR IGNORE INTO jobs(pane,start,end,outcome,signal,created,due,executor,task,inputKind,launched)
+           SELECT pane,start,end,outcome,'traces',created,0,executor,task,inputKind,launched
+           FROM jobs WHERE pane=? AND start=? AND signal='metrics'`,
+        ).run(key, start);
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
   }
   // A single atomic update acquires a lease. No transaction remains open during HTTP.
   claim(now = Date.now()) {
